@@ -3,19 +3,15 @@
 `web_search` and `image_search` run in-process (see `app.search`): they pool
 the Brave and Tavily keys from settings behind 429-driven failover. Search
 never touches Firecrawl, so it costs no Firecrawl credits; only when no search
-key is configured does `web_search` fall back to Firecrawl's own /v1/search.
+key is configured does `web_search` fall back to Firecrawl's own /v2/search.
 
 `web_scrape`, `web_map` and `web_crawl` hit FIRECRAWL_API_URL — Firecrawl's
 cloud (https://api.firecrawl.dev, with FIRECRAWL_API_KEY) or a self-hosted
-instance (no key).
-
-`web_scrape` falls back to the CamoFox stealth browser (CAMOFOX_URL), when one
-is configured, if Firecrawl times out, errors, comes back empty or gets an
-error page.
+instance (no key). There is no fallback scraper: a page Firecrawl can't read
+is reported as a failed scrape.
 """
 from __future__ import annotations
 
-import json
 import time
 
 import httpx
@@ -25,7 +21,7 @@ from ..config import settings
 from .registry import Tool
 
 MAX_OUTPUT = 30_000  # cap chars returned to the model per tool call
-FIRECRAWL_TIMEOUT_MS = 15_000  # web_scrape's Firecrawl budget before the CamoFox fallback
+FIRECRAWL_TIMEOUT_MS = 60_000  # web_scrape's per-page budget (Firecrawl v2's default)
 
 
 def _err(stage: str, exc: Exception) -> str:
@@ -55,13 +51,18 @@ def web_search(query: str, limit: int = 5) -> str:
             ]
         elif settings.FIRECRAWL_API_URL:
             resp = httpx.post(
-                f"{settings.FIRECRAWL_API_URL}/v1/search",
+                f"{settings.FIRECRAWL_API_URL}/v2/search",
                 json={"query": query, "limit": limit},
                 headers=_firecrawl_headers(),
                 timeout=45.0,
             )
             resp.raise_for_status()
-            data = resp.json().get("data", [])
+            # v2 groups results by source: {"data": {"web": [...]}}.
+            # v2's description can run to tens of KB of page text; keep it a snippet.
+            data = [
+                {**r, "description": (r.get("description") or "")[:500]}
+                for r in (resp.json().get("data") or {}).get("web") or []
+            ]
         else:
             return "Error: no search API key (Brave or Tavily) is configured."
     except Exception as exc:
@@ -102,9 +103,8 @@ def _firecrawl_scrape(url: str) -> tuple[str | None, str]:
     """(page, "") on a usable result, else (None, why it wasn't usable)."""
     try:
         resp = httpx.post(
-            f"{settings.FIRECRAWL_API_URL}/v1/scrape",
-            # Firecrawl's own per-page budget. Kept short: a page it can't
-            # render by then is one CamoFox usually renders in seconds.
+            f"{settings.FIRECRAWL_API_URL}/v2/scrape",
+            # Firecrawl's own per-page budget; the HTTP timeout allows for queueing.
             json={"url": url, "formats": ["markdown"], "timeout": FIRECRAWL_TIMEOUT_MS},
             headers=_firecrawl_headers(),
             timeout=FIRECRAWL_TIMEOUT_MS / 1000 + 30,
@@ -126,66 +126,15 @@ def _firecrawl_scrape(url: str) -> tuple[str | None, str]:
     return _page(url, meta.get("title", ""), md), ""
 
 
-# CamoFox user (its session and cookie jar) for scrape fallbacks.
-_CAMOFOX_USER = "scrape"
-
-
-def _camofox_scrape(url: str) -> tuple[str | None, str]:
-    """Render the page in CamoFox and read its visible text."""
-    base = settings.CAMOFOX_URL
-    tab_id = None
-    try:
-        r = httpx.post(
-            f"{base}/tabs",
-            json={"userId": _CAMOFOX_USER, "sessionKey": _CAMOFOX_USER, "url": url},
-            timeout=60.0,
-        )
-        r.raise_for_status()
-        tab_id = r.json().get("tabId")
-        if not tab_id:
-            return None, "no tab opened"
-        r = httpx.post(
-            f"{base}/tabs/{tab_id}/evaluate",
-            json={
-                "userId": _CAMOFOX_USER,
-                "expression": "JSON.stringify([document.title, document.body ? document.body.innerText : ''])",
-            },
-            timeout=30.0,
-        )
-        r.raise_for_status()
-        title, text = json.loads(r.json().get("result") or '["", ""]')
-    except Exception as exc:
-        return None, f"{type(exc).__name__}: {exc}"
-    finally:
-        if tab_id:
-            try:
-                httpx.delete(f"{base}/tabs/{tab_id}", params={"userId": _CAMOFOX_USER}, timeout=10.0)
-            except Exception:
-                pass
-    text = (text or "").strip()
-    if not text:
-        return None, "no content extracted"
-    return _page(url, title, text), ""
-
-
 def web_scrape(url: str) -> str:
-    if not settings.FIRECRAWL_API_URL and not settings.CAMOFOX_URL:
-        return "Error: neither FIRECRAWL_API_URL nor CAMOFOX_URL is configured."
-    why = "FIRECRAWL_API_URL is not configured"
-    if settings.FIRECRAWL_API_URL:
-        page, why = _firecrawl_scrape(url)
-        if page:
-            return page
-    if not settings.CAMOFOX_URL:
-        return f"Scrape failed: {why}"
-    page, camo_why = _camofox_scrape(url)
-    if page:
-        return page
-    return f"Scrape failed: Firecrawl ({why}); CamoFox ({camo_why})"
+    if not settings.FIRECRAWL_API_URL:
+        return "Error: FIRECRAWL_API_URL is not configured."
+    page, why = _firecrawl_scrape(url)
+    return page or f"Scrape failed: {why}"
 
 
 def web_map(url: str, limit: int = 100, search: str | None = None) -> str:
-    """List all reachable URLs on a site (Firecrawl /v1/map)."""
+    """List all reachable URLs on a site (Firecrawl /v2/map)."""
     if not settings.FIRECRAWL_API_URL:
         return "Error: FIRECRAWL_API_URL is not configured."
     body = {"url": url, "limit": max(1, min(limit, 500))}
@@ -193,17 +142,17 @@ def web_map(url: str, limit: int = 100, search: str | None = None) -> str:
         body["search"] = search
     try:
         resp = httpx.post(
-            f"{settings.FIRECRAWL_API_URL}/v1/map", json=body,
+            f"{settings.FIRECRAWL_API_URL}/v2/map", json=body,
             headers=_firecrawl_headers(), timeout=60.0,
         )
         resp.raise_for_status()
         payload = resp.json()
     except Exception as exc:
         return _err("web_map", exc)
-    links = payload.get("data") or payload.get("links") or []
+    links = payload.get("links") or []
     if not links:
         return f"No pages found for {url}"
-    # Firecrawl returns either string URLs or {url, ...} objects.
+    # v2 returns {url, title, description} objects; tolerate bare strings too.
     flat = []
     for item in links:
         if isinstance(item, str):
@@ -226,7 +175,7 @@ def web_crawl(url: str, limit: int = 10, max_wait: int = 90) -> str:
         return "Error: FIRECRAWL_API_URL is not configured."
     try:
         resp = httpx.post(
-            f"{settings.FIRECRAWL_API_URL}/v1/crawl",
+            f"{settings.FIRECRAWL_API_URL}/v2/crawl",
             json={"url": url, "limit": max(1, min(limit, 50))},
             headers=_firecrawl_headers(),
             timeout=30.0,
@@ -241,7 +190,7 @@ def web_crawl(url: str, limit: int = 10, max_wait: int = 90) -> str:
         while time.time() < deadline:
             time.sleep(2)
             s = httpx.get(
-                f"{settings.FIRECRAWL_API_URL}/v1/crawl/{job_id}",
+                f"{settings.FIRECRAWL_API_URL}/v2/crawl/{job_id}",
                 headers=_firecrawl_headers(), timeout=30.0,
             )
             s.raise_for_status()
@@ -252,7 +201,15 @@ def web_crawl(url: str, limit: int = 10, max_wait: int = 90) -> str:
             return f"Crawl {job_id} still running after timeout — partial results may be available later."
         if status.get("status") != "completed":
             return f"Crawl {job_id} ended with status '{status.get('status')}'."
-        pages = status.get("data") or []
+        pages = list(status.get("data") or [])
+        # v2 splits big results into ~10MB chunks linked by `next`.
+        nxt = status.get("next")
+        while nxt and len(pages) < 50:
+            s = httpx.get(nxt, headers=_firecrawl_headers(), timeout=30.0)
+            s.raise_for_status()
+            chunk = s.json()
+            pages.extend(chunk.get("data") or [])
+            nxt = chunk.get("next")
         if not pages:
             return f"Crawl of {url} returned no pages."
     except Exception as exc:
@@ -312,7 +269,7 @@ def web_tools() -> list[Tool]:
         ),
         Tool(
             "web_map",
-            "List all reachable URLs on a site (Firecrawl /v1/map). Use to discover "
+            "List all reachable URLs on a site (Firecrawl /v2/map). Use to discover "
             "pages under a domain before scraping specific ones. Optionally filter "
             "with `search` (only URLs matching that substring are returned).",
             {
@@ -329,7 +286,7 @@ def web_tools() -> list[Tool]:
         Tool(
             "web_crawl",
             "Crawl an entire site or section and return aggregated markdown from each "
-            "page (Firecrawl /v1/crawl, polled to completion). Slower than web_scrape — "
+            "page (Firecrawl /v2/crawl, polled to completion). Slower than web_scrape — "
             "use when you need many pages under one path. `limit` caps page count.",
             {
                 "type": "object",

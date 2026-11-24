@@ -175,7 +175,7 @@ app/
   docs.py            document attachments: PDF/text extraction for chat uploads
   storage.py         SQLite conversations (web UI + Discord DMs share one pool)
   mcp_client.py      connects mcp.json servers (stdio or HTTP)
-  tools/             registry, builtin (fs/bash), web (search + Firecrawl → CamoFox scrape), clock, delegate (sub-agent)
+  tools/             registry, builtin (fs/bash), web (search + Firecrawl scrape/map/crawl), clock, delegate (sub-agent)
 web/                 vanilla HTML/CSS/JS frontend
 wiki/                the LLM-Wiki (private space). Only home.md (the stock system prompt)
                      is committed; every other page is personal runtime data the model
@@ -461,16 +461,14 @@ conversation's upload dir like any media.
   over the pooled `BRAVE_API_KEYS` and `TAVILY_API_KEYS` — tried in
   `SEARCH_PROVIDER_ORDER`, with a key sidelined on a 429/quota error and the
   next one used — so searching costs no Firecrawl credits; with no search key
-  set, `web_search` falls back to Firecrawl's `/v1/search`. Identical queries
+  set, `web_search` falls back to Firecrawl's `/v2/search`. Identical queries
   are cached for `SEARCH_CACHE_TTL` seconds unless they look time-sensitive. `image_search` returns
   direct image URLs the model embeds in replies (Discord auto-embeds bare
   URLs; the web UI renders markdown images). `web_scrape`, `web_map` and
   `web_crawl` go to Firecrawl (`FIRECRAWL_API_URL`) — the cloud at
   `https://api.firecrawl.dev` with `FIRECRAWL_API_KEY`, or a self-hosted
-  instance with no key. `web_scrape` gives Firecrawl 15 s and, if a CamoFox
-  stealth browser is configured (`CAMOFOX_URL`), falls back to it when
-  Firecrawl times out, errors, returns nothing or hits an HTTP error page,
-  returning the page's visible text.
+  instance with no key. `web_scrape` gives Firecrawl 60 s per page; there is
+  no fallback scraper, so a page Firecrawl can't read is reported as failed.
 - **MCP**: declare servers in `mcp.json`; tools are exposed as
   `mcp__<server>__<tool>`.
 
@@ -560,7 +558,6 @@ only the path variables at the end are read from the environment.
 | `SEARCH_PROVIDER_ORDER` | Which search provider is tried first (default `brave,tavily`) |
 | `BRAVE_MONTHLY_LIMIT` | Brave's monthly allowance, for the status page's remaining-quota row (0 = show the count only) |
 | `SEARCH_CACHE_TTL` | Seconds an identical search is answered from memory (default 900; 0 disables) |
-| `CAMOFOX_URL` | Optional stealth browser `web_scrape` falls back to |
 
 † Read from the process environment (compose's `environment:` block), not the
 settings store — the store's database lives inside `DATA_DIR`.

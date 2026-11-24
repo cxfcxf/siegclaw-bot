@@ -155,9 +155,6 @@ SPECS: tuple[Spec, ...] = (
     _s("FIRECRAWL_API_KEY", "", "research", "Firecrawl API key",
        "Needed for Firecrawl's cloud. Leave blank for a self-hosted instance.",
        secret=True),
-    _s("CAMOFOX_URL", "", "research", "Camofox URL",
-       "Optional stealth browser that web_scrape falls back to when Firecrawl"
-       " can't read a page."),
     _s("BRAVE_API_KEYS", "", "research", "Brave Search API keys",
        "One key, or several separated by commas. web_search and image_search"
        " pool every Brave and Tavily key, moving to the next when one runs out.",
