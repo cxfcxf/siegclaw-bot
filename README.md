@@ -298,8 +298,11 @@ timeout = settings.BASH_TIMEOUT   # re-read every time
 
 The context meter needs each model's maximum context. Most providers report it
 on `/models` as `context_length` (or `context_window` / nested `meta`), and
-`config._context_of` reads whichever shape turns up. A model whose catalog
-entry omits it simply shows no meter.
+`config._context_of` reads whichever shape turns up (llama.cpp's
+`meta.n_ctx_train` included). For a non-OpenRouter endpoint the probe also asks
+the server root's `/props` (llama.cpp, per model in router mode) for the `n_ctx`
+it is actually running with, which wins over the training context. A model whose
+catalog entry omits it simply shows no meter.
 
 ### Discord
 

@@ -117,13 +117,43 @@ def probe_models(base_url: str, api_key: str | None, timeout: float = 4.0) -> li
         resp = httpx.get(f"{base_url}/models", headers=headers, timeout=timeout)
         resp.raise_for_status()
         data = resp.json().get("data", [])
-        return [
+        models = [
             {"id": m["id"], "context": _context_of(m)}
             for m in data
             if "id" in m
         ]
     except Exception:
         return None
+    if not is_openrouter(base_url):
+        _fill_served_context(base_url, headers, models, timeout)
+    return models
+
+
+def _props_ctx(props: dict) -> int | None:
+    """The context a llama.cpp server is actually running with, from /props
+    (top-level `n_ctx` on newer builds, else default_generation_settings)."""
+    for v in (props.get("n_ctx"), (props.get("default_generation_settings") or {}).get("n_ctx")):
+        if isinstance(v, int) and v > 0:
+            return v
+    return None
+
+
+def _fill_served_context(base_url: str, headers: dict, models: list[dict], timeout: float) -> None:
+    """llama.cpp-style servers list only the model's *training* context on
+    /models (meta.n_ctx_train), or nothing at all; the window actually usable is
+    the server's configured n_ctx, reported by /props at the server root (per
+    model with ?model= in router mode). Prefer that when it answers."""
+    root = base_url[:-3] if base_url.endswith("/v1") else base_url
+    for m in models[:8]:  # a local server lists a handful; never fan out widely
+        params = {"model": m["id"]} if len(models) > 1 else None
+        try:
+            resp = httpx.get(f"{root}/props", headers=headers, params=params, timeout=timeout)
+            resp.raise_for_status()
+            ctx = _props_ctx(resp.json())
+        except Exception:
+            return  # no /props: not a llama.cpp server, keep what /models said
+        if ctx:
+            m["context"] = ctx
 
 
 @dataclass
@@ -153,7 +183,8 @@ def _context_of(m: dict) -> int | None:
         if isinstance(v, int):
             return v
     meta = m.get("meta") or {}
-    for key in ("n_ctx", "context_length", "context_window"):
+    # llama.cpp reports the model's training context as meta.n_ctx_train.
+    for key in ("n_ctx", "context_length", "context_window", "n_ctx_train"):
         v = meta.get(key)
         if isinstance(v, int):
             return v
@@ -252,6 +283,25 @@ def detect_providers() -> list[AvailableProvider]:
     ids = [m["id"] for m in models]
     ctx = {m["id"]: m["context"] for m in models if m["context"]}
     return [AvailableProvider(PROVIDER_ID, PROVIDER.name(), base_url, ids, ctx, effort)]
+
+
+def context_window(provider_id: str, model: str) -> int | None:
+    """The max context of `model` from the endpoint's full (unfiltered) catalog,
+    so a default model that MODEL_FILTER hides from the picker still resolves.
+
+    A miss (the catalog fetch failed or timed out — e.g. the server was busy or
+    still loading — or the cached entry predates the model) re-probes once, so
+    a transient failure isn't reported as "context window unknown"."""
+    base_url, key = PROVIDER.base_url(), PROVIDER.api_key()
+    if provider_id != PROVIDER_ID or not base_url:
+        return None
+
+    def lookup(models: list[dict] | None) -> int | None:
+        return next((m["context"] for m in models or [] if m["id"] == model), None)
+
+    return lookup(_cached_models(PROVIDER_ID, base_url, key)) or lookup(
+        _do_fetch_models(PROVIDER_ID, base_url, key)
+    )
 
 
 def resolve_default_model(

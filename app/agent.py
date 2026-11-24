@@ -568,7 +568,13 @@ async def agent_loop(
         tool_schemas = registry.schemas()
     final_answer = ""
     final_answer_id: str | None = None  # stored id of the message holding it
-    total_tokens = 0  # completion tokens across all model calls this turn (for tok/s)
+    total_tokens = 0  # completion tokens across all model calls this turn (billed)
+    # Generation speed: tokens and seconds measured only while the model is
+    # actually streaming output (first output delta → last chunk of each call),
+    # so prompt processing, queueing and tool execution don't dilute it and
+    # reasoning tokens aren't divided by just the answer's streaming time.
+    gen_tokens = 0
+    gen_seconds = 0.0
     last_prompt_tokens = 0  # prompt tokens of the final model call (context usage)
     turn_prompt_tokens = 0  # prompt tokens summed over every call (billed total)
     seen_calls: set[tuple[str, str]] = set()
@@ -623,6 +629,9 @@ async def agent_loop(
         reasoning_details: list[dict[str, Any]] = []
         tool_calls: list[dict[str, Any]] = []
         finish_reason = None
+        call_tokens = 0
+        first_out: float | None = None  # when this call's first output delta arrived
+        last_out: float | None = None
 
         try:
             async for chunk in stream:
@@ -631,6 +640,7 @@ async def agent_loop(
                 if u:
                     if getattr(u, "completion_tokens", None):
                         total_tokens += u.completion_tokens
+                        call_tokens = u.completion_tokens
                     pt = getattr(u, "prompt_tokens", None)
                     if pt:
                         last_prompt_tokens = pt
@@ -657,6 +667,10 @@ async def agent_loop(
                         reasoning_piece = (reasoning_piece or "") + (
                             getattr(rd, "text", None) or getattr(rd, "summary", None) or ""
                         )
+                if reasoning_piece or getattr(delta, "content", None) or getattr(delta, "tool_calls", None):
+                    last_out = time.monotonic()
+                    if first_out is None:
+                        first_out = last_out
                 if reasoning_piece:
                     reasoning_buf += reasoning_piece
                     yield {"type": "reasoning", "text": reasoning_piece}
@@ -685,6 +699,12 @@ async def agent_loop(
                 "public_message": describe_error(exc, public=True),
             }
             return
+
+        # The first output token is produced before the clock starts, so the
+        # measured interval covers the remaining call_tokens - 1.
+        if first_out is not None and last_out > first_out and call_tokens > 1:
+            gen_tokens += call_tokens - 1
+            gen_seconds += last_out - first_out
 
         # Persist the assistant message (content and/or tool calls). Reasoning is
         # stored for the UI; its structured blocks are also kept on the
@@ -741,6 +761,8 @@ async def agent_loop(
         yield usage()
         yield {
             "type": "done", "tokens": total_tokens or None,
+            "gen_tokens": gen_tokens or None,
+            "gen_ms": round(gen_seconds * 1000) if gen_tokens else None,
             "prompt_tokens": last_prompt_tokens or None,
             "message_id": final_answer_id, "text": final_answer,
         }

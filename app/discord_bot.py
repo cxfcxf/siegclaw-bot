@@ -45,6 +45,7 @@ from .agent import (
 from .config import (
     MAX_DISCORD_LENGTH,
     UPLOADS_DIR,
+    context_window,
     detect_providers,
     effort_for,
     get_provider,
@@ -1073,11 +1074,7 @@ def _default_model_line() -> str:
     if pm is None:
         return "No model available — check provider config."
     provider, model, effort = pm
-    ctx = None
-    for p in detect_providers():
-        if p.id == provider:
-            ctx = p.model_context.get(model)
-            break
+    ctx = context_window(provider, model)
     parts = [f"`{provider}/{model}`"]
     ctx_str = _fmt_ctx(ctx)
     parts.append(f"{ctx_str} context" if ctx_str else "context window unknown")

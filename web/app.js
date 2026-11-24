@@ -1854,9 +1854,10 @@ async function send(providedText, providedImages, providedDocs) {
   // in the status pill; once the answer starts it lives in a chip after the copy
   // icon under the response, then settles to total · thought · tok/s on done.
   const turnStart = performance.now();
-  let firstTokenAt = null;
   let thinkingMs = 0, thinkStart = null;
-  let completionTokens = 0;
+  // Generation speed comes from the server, which times only the spans where
+  // the model was streaming output (not prompt processing or tool runs).
+  let genTokens = 0, genMs = 0;
   let metricsEl = null;
   const liveTimer = setInterval(renderLiveMetrics, 100);
 
@@ -1897,13 +1898,12 @@ async function send(providedText, providedImages, providedDocs) {
     if (clock) clock.textContent = fmtDur(total);
     if (!metricsEl) return;  // tool-only or errored turn with no answer bubble
     metricsEl.classList.remove("live");
-    const genMs = firstTokenAt ? performance.now() - firstTokenAt : 0;
     const parts = [fmtDur(total)];
     const title = ["total " + fmtDur(total)];
     if (thinkingMs > 200) { parts.push("thought " + fmtDur(thinkingMs)); title.push("thinking " + fmtDur(thinkingMs)); }
-    if (completionTokens > 0 && genMs > 250) {
-      parts.push((completionTokens / (genMs / 1000)).toFixed(1) + " tok/s");
-      title.push(completionTokens + " tokens in " + fmtDur(genMs));
+    if (genTokens > 0 && genMs > 250) {
+      parts.push((genTokens / (genMs / 1000)).toFixed(1) + " tok/s");
+      title.push(genTokens + " tokens generated in " + fmtDur(genMs));
     }
     setMetricsText(parts.join(" · "), title.join(" · "));
   }
@@ -2017,7 +2017,6 @@ async function send(providedText, providedImages, providedDocs) {
         break;
       case "token":
         thinkTick(false);
-        if (firstTokenAt === null) firstTokenAt = performance.now();
         endThinking();  // reasoning for this step is done once the answer starts
         if (!assistantBubble) assistantBubble = addMessageBubble("assistant", "", null, null, turnModel);
         ensureMetricsEl(assistantBubble);
@@ -2070,7 +2069,7 @@ async function send(providedText, providedImages, providedDocs) {
           const w = assistantBubble.closest(".msg");
           if (w && !w.dataset.msgId) w.dataset.msgId = ev.message_id;
         }
-        if (ev.tokens) completionTokens = ev.tokens;
+        if (ev.gen_tokens && ev.gen_ms) { genTokens = ev.gen_tokens; genMs = ev.gen_ms; }
         if (ev.prompt_tokens) state.promptTokens = ev.prompt_tokens;
         endThinking();
         runningTools.clear();
