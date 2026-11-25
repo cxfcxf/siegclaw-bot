@@ -152,8 +152,11 @@ SPECS: tuple[Spec, ...] = (
     _s("FIRECRAWL_API_URL", "", "research", "Firecrawl URL",
        "Scrape, map and crawl backend: https://api.firecrawl.dev for"
        " Firecrawl's cloud, or a self-hosted instance."),
-    _s("FIRECRAWL_API_KEY", "", "research", "Firecrawl API key",
-       "Needed for Firecrawl's cloud. Leave blank for a self-hosted instance.",
+    _s("FIRECRAWL_API_KEY", "", "research", "Firecrawl API keys",
+       "Needed for Firecrawl's cloud: one key, or several separated by commas."
+       " Each key is used until its credits run out, then the next, and an"
+       " empty key is picked up again once its month renews. Leave blank for a"
+       " self-hosted instance.",
        secret=True),
     _s("BRAVE_API_KEYS", "", "research", "Brave Search API keys",
        "One key, or several separated by commas. web_search and image_search"

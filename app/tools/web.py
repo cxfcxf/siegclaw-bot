@@ -6,8 +6,8 @@ never touches Firecrawl, so it costs no Firecrawl credits; only when no search
 key is configured does `web_search` fall back to Firecrawl's own /v2/search.
 
 `web_scrape`, `web_map` and `web_crawl` hit FIRECRAWL_API_URL — Firecrawl's
-cloud (https://api.firecrawl.dev, with FIRECRAWL_API_KEY) or a self-hosted
-instance (no key). There is no fallback scraper: a page Firecrawl can't read
+cloud (https://api.firecrawl.dev, with FIRECRAWL_API_KEY, which may pool several
+keys; see `app.firecrawl`) or a self-hosted instance (no key). There is no fallback scraper: a page Firecrawl can't read
 is reported as a failed scrape.
 """
 from __future__ import annotations
@@ -16,7 +16,7 @@ import time
 
 import httpx
 
-from .. import search
+from .. import firecrawl, search
 from ..config import settings
 from .registry import Tool
 
@@ -34,12 +34,6 @@ def _truncate(text: str, limit: int = MAX_OUTPUT) -> str:
     return text
 
 
-def _firecrawl_headers() -> dict[str, str]:
-    """Bearer auth for Firecrawl's cloud; a self-hosted instance takes no key."""
-    key = settings.FIRECRAWL_API_KEY
-    return {"Authorization": f"Bearer {key}"} if key else {}
-
-
 def web_search(query: str, limit: int = 5) -> str:
     limit = max(1, min(limit, 10))
     try:
@@ -50,11 +44,8 @@ def web_search(query: str, limit: int = 5) -> str:
                 for r in results[:limit]
             ]
         elif settings.FIRECRAWL_API_URL:
-            resp = httpx.post(
-                f"{settings.FIRECRAWL_API_URL}/v2/search",
-                json={"query": query, "limit": limit},
-                headers=_firecrawl_headers(),
-                timeout=45.0,
+            resp, _ = firecrawl.request(
+                "POST", "/v2/search", json={"query": query, "limit": limit}, timeout=45.0,
             )
             resp.raise_for_status()
             # v2 groups results by source: {"data": {"web": [...]}}.
@@ -102,11 +93,10 @@ def _page(url: str, title: str, body: str) -> str:
 def _firecrawl_scrape(url: str) -> tuple[str | None, str]:
     """(page, "") on a usable result, else (None, why it wasn't usable)."""
     try:
-        resp = httpx.post(
-            f"{settings.FIRECRAWL_API_URL}/v2/scrape",
+        resp, _ = firecrawl.request(
+            "POST", "/v2/scrape",
             # Firecrawl's own per-page budget; the HTTP timeout allows for queueing.
             json={"url": url, "formats": ["markdown"], "timeout": FIRECRAWL_TIMEOUT_MS},
-            headers=_firecrawl_headers(),
             timeout=FIRECRAWL_TIMEOUT_MS / 1000 + 30,
         )
         resp.raise_for_status()
@@ -141,10 +131,7 @@ def web_map(url: str, limit: int = 100, search: str | None = None) -> str:
     if search:
         body["search"] = search
     try:
-        resp = httpx.post(
-            f"{settings.FIRECRAWL_API_URL}/v2/map", json=body,
-            headers=_firecrawl_headers(), timeout=60.0,
-        )
+        resp, _ = firecrawl.request("POST", "/v2/map", json=body, timeout=60.0)
         resp.raise_for_status()
         payload = resp.json()
     except Exception as exc:
@@ -174,11 +161,8 @@ def web_crawl(url: str, limit: int = 10, max_wait: int = 90) -> str:
     if not settings.FIRECRAWL_API_URL:
         return "Error: FIRECRAWL_API_URL is not configured."
     try:
-        resp = httpx.post(
-            f"{settings.FIRECRAWL_API_URL}/v2/crawl",
-            json={"url": url, "limit": max(1, min(limit, 50))},
-            headers=_firecrawl_headers(),
-            timeout=30.0,
+        resp, key = firecrawl.request(
+            "POST", "/v2/crawl", json={"url": url, "limit": max(1, min(limit, 50))}, timeout=30.0,
         )
         resp.raise_for_status()
         job = resp.json()
@@ -191,7 +175,8 @@ def web_crawl(url: str, limit: int = 10, max_wait: int = 90) -> str:
             time.sleep(2)
             s = httpx.get(
                 f"{settings.FIRECRAWL_API_URL}/v2/crawl/{job_id}",
-                headers=_firecrawl_headers(), timeout=30.0,
+                # The job belongs to the account that started it.
+                headers=firecrawl.headers(key), timeout=30.0,
             )
             s.raise_for_status()
             status = s.json()
@@ -205,7 +190,7 @@ def web_crawl(url: str, limit: int = 10, max_wait: int = 90) -> str:
         # v2 splits big results into ~10MB chunks linked by `next`.
         nxt = status.get("next")
         while nxt and len(pages) < 50:
-            s = httpx.get(nxt, headers=_firecrawl_headers(), timeout=30.0)
+            s = httpx.get(nxt, headers=firecrawl.headers(key), timeout=30.0)
             s.raise_for_status()
             chunk = s.json()
             pages.extend(chunk.get("data") or [])

@@ -470,7 +470,11 @@ conversation's upload dir like any media.
   URLs; the web UI renders markdown images). `web_scrape`, `web_map` and
   `web_crawl` go to Firecrawl (`FIRECRAWL_API_URL`) — the cloud at
   `https://api.firecrawl.dev` with `FIRECRAWL_API_KEY`, or a self-hosted
-  instance with no key. `web_scrape` gives Firecrawl 60 s per page; there is
+  instance with no key. `FIRECRAWL_API_KEY` may list several keys
+  (comma-separated): each is used until Firecrawl answers 402 (out of
+  credits), then it is skipped until its billing period renews (read from
+  `/v2/team/credit-usage`) and the next key takes over. The status page shows
+  each key's remaining credits. `web_scrape` gives Firecrawl 60 s per page; there is
   no fallback scraper, so a page Firecrawl can't read is reported as failed.
 - **MCP**: declare servers in `mcp.json`; tools are exposed as
   `mcp__<server>__<tool>`.
@@ -556,7 +560,7 @@ only the path variables at the end are read from the environment.
 | `DATA_DIR` † | SQLite DBs and uploads (default `./data`) |
 | `MCP_CONFIG_PATH` † | MCP server definitions (default `./mcp.json`) |
 | `FIRECRAWL_API_URL` | Firecrawl backend for scrape/map/crawl (`https://api.firecrawl.dev` or self-hosted) |
-| `FIRECRAWL_API_KEY` | Firecrawl cloud API key (secret; blank when self-hosted) |
+| `FIRECRAWL_API_KEY` | Firecrawl cloud API key(s), comma-separated, used in order until each runs out (secret; blank when self-hosted) |
 | `BRAVE_API_KEYS`, `TAVILY_API_KEYS` | Search keys for `web_search` / `image_search` (secret; comma-separated to pool several) |
 | `SEARCH_PROVIDER_ORDER` | Which search provider is tried first (default `brave,tavily`) |
 | `BRAVE_MONTHLY_LIMIT` | Brave's monthly allowance, for the status page's remaining-quota row (0 = show the count only) |

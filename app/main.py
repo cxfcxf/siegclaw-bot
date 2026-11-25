@@ -29,7 +29,7 @@ from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import docs, research, search as search_keys, settings as settings_store, storage, stt, tts, wiki
+from . import docs, firecrawl, research, search as search_keys, settings as settings_store, storage, stt, tts, wiki
 from .agent import build_registry, resolve_for_turn, run_turn
 from .config import (
     DATA_DIR,
@@ -514,6 +514,13 @@ async def api_status():
         except Exception as e:
             search = {"error": f"{type(e).__name__}: {e}"}
 
+    scrape = None
+    if settings.FIRECRAWL_API_URL and firecrawl.keys():
+        try:
+            scrape = await asyncio.to_thread(firecrawl.usage)
+        except Exception as e:
+            scrape = {"error": f"{type(e).__name__}: {e}"}
+
     def providers_snapshot():
         return [
             {
@@ -534,6 +541,7 @@ async def api_status():
     return {
         "providers": providers,
         "search": search,
+        "firecrawl": scrape,
         "stats": stats,
         "storage": {"db_bytes": db_size, "uploads_bytes": uploads_size},
         "discord": {

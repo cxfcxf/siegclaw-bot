@@ -2486,6 +2486,21 @@ function renderStatus(data) {
   }
   body.appendChild(search);
 
+  if (data.firecrawl) {
+    const fc = statusSection("Firecrawl credits");
+    if (data.firecrawl.error) {
+      fc.appendChild(statusRows([["firecrawl", data.firecrawl.error, "bad"]]));
+    } else {
+      fc.appendChild(statusRows(data.firecrawl.map((k) => {
+        let val = k.remaining == null ? "?" : `${k.remaining} left of ${k.plan}`;
+        if (k.resets) val += ` · renews ${new Date(k.resets).toLocaleDateString()}`;
+        if (k.sidelined) val += ` · ⏸ ${k.sidelined}`;
+        return [k.slot, val, k.sidelined ? "warn" : ""];
+      })));
+    }
+    body.appendChild(fc);
+  }
+
   const usage = statusSection("Model usage (replies)");
   const models = (data.stats.models || []).slice(0, 12);
   usage.appendChild(statusRows(
