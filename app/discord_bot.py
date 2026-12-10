@@ -868,6 +868,10 @@ def create_client(mcp_manager) -> discord.Client:
                                         await stream_msg.edit(content=preview)
                                 except Exception as e:
                                     log.debug("Stream edit failed: %s", e)
+                        elif et == "discard":
+                            # Cut-off reply: drop it; the retry's answer
+                            # replaces the live preview on the next edit.
+                            reply_text = ""
                         elif et == "tool_call":
                             if event.get("name") == "deep_research":
                                 # Handoff happened — disarm, same as the web

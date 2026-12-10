@@ -224,6 +224,19 @@ def reasoning_extra_body(
     return {"reasoning_effort": effort} if think and effort else {}
 
 
+def no_think_extra_body(provider: str, model: str = "") -> dict[str, Any]:
+    """Request body that turns reasoning off, used to force a direct answer
+    after a reply hit the output cap. OpenRouter has its own switch; other
+    servers (vLLM, SGLang, llama.cpp serving Qwen-style models) take the chat
+    template's `enable_thinking` flag. A server that rejects the field gets the
+    call again without it (see agent_loop)."""
+    body = reasoning_extra_body(provider, False, model=model)
+    spec = get_provider(provider)
+    if spec is not None and not is_openrouter(spec.base_url()):
+        body["chat_template_kwargs"] = {"enable_thinking": False}
+    return body
+
+
 def _merge_reasoning_details(acc: list[dict[str, Any]], pieces: list[Any]) -> None:
     """Fold streamed `reasoning_details` deltas into whole blocks. OpenRouter
     streams each block in fragments sharing an `index`; text-like fields
@@ -586,7 +599,13 @@ async def agent_loop(
         }
 
     iteration_cap = max_iterations or settings.MAX_AGENT_ITERATIONS
-    for _i in range(iteration_cap):
+    # Set once a reply hits MAX_OUTPUT_TOKENS: the next call runs without tools
+    # or reasoning so the model has to answer. A second cut-off ends the turn.
+    forcing_answer = False
+    # One spare iteration so a cut-off on the last step still gets its retry.
+    for _i in range(iteration_cap + 1):
+        if _i == iteration_cap and not forcing_answer:
+            break
         # On the final allowed step, don't let the loop dead-end with no answer:
         # tell the model it's out of tool budget and strip the tools so it must
         # return its best prose answer from what it already gathered.
@@ -601,20 +620,32 @@ async def agent_loop(
                 ),
             })
         sent = clear_old_tool_results(messages)
+        call_body = no_think_extra_body(provider, model) if forcing_answer else extra_body
+        cap_kwargs = (
+            {"max_tokens": settings.MAX_OUTPUT_TOKENS} if settings.MAX_OUTPUT_TOKENS else {}
+        )
 
-        async def _create():
+        async def _create(body=call_body):
             return await client.chat.completions.create(
                 model=model,
                 messages=sent,
-                tools=None if final_pass else (tool_schemas or None),
+                tools=None if (final_pass or forcing_answer) else (tool_schemas or None),
                 stream=True,
                 # Ask the server to emit a final usage chunk so the UI can show tok/s.
                 stream_options={"include_usage": True},
-                extra_body=extra_body,
+                extra_body=body,
+                **cap_kwargs,
             )
 
         try:
-            stream = await with_retries(_create)
+            try:
+                stream = await with_retries(_create)
+            except openai.BadRequestError:
+                if not forcing_answer or "chat_template_kwargs" not in call_body:
+                    raise
+                # The server doesn't take the thinking switch: ask without it.
+                plain = {k: v for k, v in call_body.items() if k != "chat_template_kwargs"}
+                stream = await with_retries(lambda: _create(plain))
         except Exception as exc:
             yield usage()
             log.error("Completion call failed: %s: %s", type(exc).__name__, exc)
@@ -705,6 +736,38 @@ async def agent_loop(
         if first_out is not None and last_out > first_out and call_tokens > 1:
             gen_tokens += call_tokens - 1
             gen_seconds += last_out - first_out
+
+        if finish_reason == "length":
+            # The reply hit the output cap (or the context filled). Cut-off text
+            # is almost always a repetition loop, so none of it is kept: not in
+            # the conversation, not stored, and consumers drop what they have
+            # buffered for this step.
+            log.warning(
+                "Reply cut off at the output cap (%d tokens: %d reasoning chars,"
+                " %d answer chars, %d tool calls)%s",
+                call_tokens, len(reasoning_buf), len(content_buf), len(tool_calls),
+                "; giving up" if forcing_answer else "; asking for a direct answer",
+            )
+            yield {"type": "discard"}
+            if forcing_answer:
+                yield usage()
+                yield {
+                    "type": "error",
+                    "message": "The reply ran past the output limit twice and was cut off.",
+                }
+                return
+            forcing_answer = True
+            messages.append({
+                "role": "user",
+                "content": (
+                    "(system) Your last reply ran past the output limit and was cut"
+                    " off, most likely because it got stuck repeating itself. It"
+                    " has been discarded. Do not reason any further and do not"
+                    " call tools: answer now, directly and concisely, from what"
+                    " you already have."
+                ),
+            })
+            continue
 
         # Persist the assistant message (content and/or tool calls). Reasoning is
         # stored for the UI; its structured blocks are also kept on the

@@ -2043,6 +2043,19 @@ async function send(providedText, providedImages, providedDocs) {
         showRunningTools(`${ev.name} · ${truncate(ev.arguments || "", 48)}`);
         assistantBubble = null; assistantText = "";  // text after a tool is a new bubble
         break;
+      case "discard":
+        // The reply hit the output cap and was dropped server-side; the model
+        // is asked again for a direct answer, which streams in fresh.
+        if (thinkingBlock) {
+          thinkingBlock.label.textContent = "Ran past the output limit — cut off";
+          thinkingBlock.details.classList.remove("live");
+          thinkingBlock = null;
+          setTraceThinking(false);
+        }
+        if (assistantBubble) { assistantBubble.closest(".msg").remove(); assistantBubble = null; }
+        assistantText = "";
+        setStatus("↳ reply ran past the output limit; asking for a direct answer");
+        break;
       case "tool_result": {
         const b = toolBlocks[ev.id];
         if (b) {

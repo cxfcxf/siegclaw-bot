@@ -140,6 +140,8 @@ class Scheduler:
                 et = ev.get("type")
                 if et == "token":
                     result += ev.get("text", "")
+                elif et == "discard":
+                    result = ""  # cut-off reply, dropped by the agent loop
                 elif et == "tool_call":
                     # Text streamed before a tool call is working narration, not
                     # the answer — deliver only the final post-tools message

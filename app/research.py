@@ -148,8 +148,8 @@ async def _run(cid: str, provider: str, model: str, effort: str | None,
             et = ev.get("type")
             if et == "token":
                 report += ev.get("text", "")
-            elif et == "tool_call":
-                report = ""  # pre-tool narration isn't the report
+            elif et in ("tool_call", "discard"):
+                report = ""  # pre-tool narration / cut-off text isn't the report
             elif et == "error":
                 error = ev.get("message")
     except Exception as e:

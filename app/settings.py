@@ -122,6 +122,11 @@ SPECS: tuple[Spec, ...] = (
     _i("MAX_AGENT_ITERATIONS", 25, "agent", "Max agent iterations",
        "Tool-call rounds allowed in a single turn before it is cut off.",
        minimum=1, maximum=200),
+    _i("MAX_OUTPUT_TOKENS", 32_000, "agent", "Max output tokens per reply",
+       "Tokens one model call may generate, reasoning included. A reply that"
+       " hits it is usually stuck repeating itself: it is dropped and the model"
+       " is asked once more to answer directly, with reasoning off. 0 = no cap.",
+       minimum=0, maximum=1_000_000),
     _i("CONTEXT_CLEAR_TRIGGER", 100_000, "agent", "Clear old tool results after (chars)",
        "Once the tool results still in a conversation exceed this many"
        " characters, older ones are replaced by a short stub before the next"
