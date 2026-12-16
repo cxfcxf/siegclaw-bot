@@ -140,6 +140,7 @@ def builtin_tools() -> list[Tool]:
                 "required": ["path", "content"],
             },
             write_file,
+            strict=True,
         ),
         Tool(
             "edit_file",
@@ -157,6 +158,7 @@ def builtin_tools() -> list[Tool]:
                 "required": ["path", "old", "new"],
             },
             edit_file,
+            strict=True,
         ),
         Tool(
             "list_dir",
@@ -187,5 +189,6 @@ def builtin_tools() -> list[Tool]:
                 "required": ["command"],
             },
             bash,
+            strict=True,
         ),
     ]

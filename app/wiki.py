@@ -333,5 +333,6 @@ def wiki_tools(writable: bool, space: str = PRIVATE) -> list[Tool]:
          },
          "required": ["name", "summary", "content"]},
         write_wiki_page,
+        strict=True,
     ))
     return tools

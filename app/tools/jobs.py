@@ -93,6 +93,7 @@ def job_tools() -> list[Tool]:
                 "required": ["name", "prompt"],
             },
             _schedule_job,
+            strict=True,
         ),
         Tool(
             "list_scheduled_jobs",
@@ -109,5 +110,6 @@ def job_tools() -> list[Tool]:
                 "required": ["job_id"],
             },
             _cancel_job,
+            strict=True,
         ),
     ]

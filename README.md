@@ -205,7 +205,13 @@ data/                SQLite DBs + uploads (runtime, gitignored; media lives in
   MCP) runs alone, in order. Each result reaches the UI the moment its tool
   finishes, while the conversation records them in the order the model asked. A
   read-only call repeated with identical arguments in one turn is answered with
-  a pointer to the earlier result instead of running again.
+  a pointer to the earlier result instead of running again, unless that result
+  failed or has since been cleared from context. `current_time` always runs.
+- **Sloppy tool arguments are repaired** (`app/tools/registry.py`): numbers and
+  booleans sent as strings are converted, empty optional arguments fall back to
+  their defaults, and arguments a tool doesn't have are ignored with a note to
+  the model. Tools that change something (`strict=True`: shell, file and wiki
+  writes, jobs) refuse unknown arguments instead. MCP arguments pass untouched.
 - **Old tool results are cleared**: before each model call, once the tool
   results still in context pass `CONTEXT_CLEAR_TRIGGER` characters, all but the
   newest `CONTEXT_KEEP_TOOL_RESULTS` are replaced by a one-line stub (the stored

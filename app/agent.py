@@ -463,14 +463,18 @@ async def run_turn(
 
 # Tools that only read. They are safe to run concurrently, and calling one again
 # with identical arguments within a turn can only return what is already in the
-# context, so a repeat is answered from the earlier result instead. Anything not
-# listed (shell, wiki writes, jobs, MCP) runs one call at a time, in
-# the order the model asked.
+# context, so a repeat is answered from the earlier result instead (unless that
+# result failed or has been cleared from the context, or the tool is in
+# REPEATABLE_TOOLS). Anything not listed (shell, wiki writes, jobs, MCP) runs one
+# call at a time, in the order the model asked.
 READ_ONLY_TOOLS = frozenset({
     "web_search", "image_search", "web_scrape", "web_map", "web_crawl",
     "search_wiki", "read_wiki_page", "current_time", "delegate",
     "fetch_user_messages", "fetch_channel_history",
 })
+
+# Read-only tools whose answer changes between identical calls: never deduplicated.
+REPEATABLE_TOOLS = frozenset({"current_time"})
 
 _DUPLICATE_CALL = (
     "You already made this exact tool call — its result is above. Use that "
@@ -520,11 +524,12 @@ def clear_old_tool_results(messages: list[dict[str, Any]]) -> list[dict[str, Any
 
 
 async def _run_tool_calls(
-    registry: Registry, calls: list[dict[str, Any]], seen: set[tuple[str, str]],
+    registry: Registry, calls: list[dict[str, Any]], seen: dict[tuple[str, str], str],
 ) -> AsyncGenerator[tuple[int, str], None]:
     """Yield (index into `calls`, result) as each call finishes. Consecutive
     read-only calls run concurrently, so their results arrive in completion
-    order; any other call runs alone, after everything before it."""
+    order; any other call runs alone, after everything before it. `seen` maps
+    each read-only call already answered this turn to the id of that answer."""
     async def one(i: int, tc: dict[str, Any]) -> tuple[int, str]:
         return i, await _run_one(tc)
 
@@ -535,13 +540,17 @@ async def _run_tool_calls(
             args = json.loads(raw_args)
         except json.JSONDecodeError as exc:
             return f"Invalid tool arguments (not valid JSON): {exc}"
-        if name in READ_ONLY_TOOLS:
-            key = (name, json.dumps(args, sort_keys=True))
-            if key in seen:
-                log.info("Tool %s skipped (duplicate call)", name)
-                return _DUPLICATE_CALL
-            seen.add(key)
-        return await registry.call(name, args)
+        if name not in READ_ONLY_TOOLS or name in REPEATABLE_TOOLS:
+            return await registry.call(name, args)
+        key = (name, json.dumps(args, sort_keys=True))
+        if key in seen:
+            log.info("Tool %s skipped (duplicate call)", name)
+            return _DUPLICATE_CALL
+        seen[key] = tc["id"]
+        result = await registry.call(name, args)
+        if result.startswith(f"Error running tool '{name}'"):
+            seen.pop(key, None)  # nothing to reuse, so let the model retry
+        return result
 
     batch: list[tuple[int, dict[str, Any]]] = []
     for i, tc in enumerate([*calls, None]):  # sentinel flushes the last batch
@@ -590,7 +599,7 @@ async def agent_loop(
     gen_seconds = 0.0
     last_prompt_tokens = 0  # prompt tokens of the final model call (context usage)
     turn_prompt_tokens = 0  # prompt tokens summed over every call (billed total)
-    seen_calls: set[tuple[str, str]] = set()
+    seen_calls: dict[tuple[str, str], str] = {}  # read-only call → id of its result
 
     def usage() -> dict[str, Any]:
         return {
@@ -620,6 +629,13 @@ async def agent_loop(
                 ),
             })
         sent = clear_old_tool_results(messages)
+        # A cleared result is no longer "above": its stub invites the model to
+        # call the tool again, so stop treating that call as a duplicate.
+        cleared = {
+            m.get("tool_call_id") for m, s in zip(messages, sent) if s is not m
+        }
+        if cleared:
+            seen_calls = {k: i for k, i in seen_calls.items() if i not in cleared}
         call_body = no_think_extra_body(provider, model) if forcing_answer else extra_body
         cap_kwargs = (
             {"max_tokens": settings.MAX_OUTPUT_TOKENS} if settings.MAX_OUTPUT_TOKENS else {}
