@@ -100,8 +100,9 @@ SPECS: tuple[Spec, ...] = (
        "Every new conversation — web, DM, channel — starts here. Blank selects"
        " whatever the endpoint lists first."),
     _s("DEFAULT_EFFORT", "high", "models", "Default reasoning effort",
-       "OpenRouter accepts low, medium, high, xhigh or max; other servers low,"
-       " medium or high. Blank lets the model decide."),
+       "The levels come from the endpoint when it lists them for the model. One"
+       " the model doesn't have is sent as the nearest it does. Blank lets the"
+       " model decide."),
     _s("MODEL_FILTER", "", "models", "Model filter",
        "Comma-separated text to match model ids against (e.g. anthropic/,"
        " openai/gpt-6, deepseek/); only matching models are listed in the"

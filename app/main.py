@@ -29,7 +29,7 @@ from fastapi.responses import StreamingResponse
 from fastapi.staticfiles import StaticFiles
 from pydantic import BaseModel
 
-from . import docs, firecrawl, research, search as search_keys, settings as settings_store, storage, stt, tts, wiki
+from . import docs, firecrawl, research, search as search_keys, settings as settings_store, storage, stt, tts, turns, wiki
 from .agent import build_registry, resolve_for_turn, run_turn
 from .config import (
     DATA_DIR,
@@ -90,6 +90,7 @@ async def lifespan(app: FastAPI):
 
     yield
 
+    await turns.shutdown()
     await scheduler.stop()
     if discord_client is not None:
         await discord_client.close()
@@ -142,8 +143,8 @@ class WikiPageUpdate(BaseModel):
 
 # --- Providers -------------------------------------------------------------
 @app.get("/api/providers")
-def api_providers():
-    providers = detect_providers()
+def api_providers(refresh: bool = False):
+    providers = detect_providers(refresh)
     default = resolve_default_model({p.id: p for p in providers})
     return {
         "providers": [
@@ -154,6 +155,8 @@ def api_providers():
                 "models": p.models,
                 "model_context": p.model_context,
                 "effort_levels": p.effort_levels,
+                "model_efforts": p.model_efforts,
+                "loaded": p.loaded,
             }
             for p in providers
         ],
@@ -228,7 +231,11 @@ def api_settings_test_provider(body: ProviderTest):
 def api_list_conversations():
     # groups ride along so the sidebar renders empty groups too (first-class:
     # a group can exist with no conversations in it).
-    return {"conversations": storage.list_conversations(), "groups": storage.list_groups()}
+    # live: conversations with a reply running right now.
+    return {
+        "conversations": storage.list_conversations(), "groups": storage.list_groups(),
+        "live": turns.live_ids(),
+    }
 
 
 class GroupCreate(BaseModel):
@@ -278,7 +285,13 @@ def api_get_conversation(cid: str):
     convo = storage.get_conversation(cid)
     if not convo:
         raise HTTPException(404, "conversation not found")
-    return {"conversation": convo, "messages": storage.get_messages(cid)}
+    # live: a reply is running. Its events replay from the user message named
+    # here, so a client drops the stored messages after it and watches instead.
+    turn = turns.get(cid)
+    return {
+        "conversation": convo, "messages": storage.get_messages(cid),
+        "live": {"user_message_id": turn.user_message_id} if turn else None,
+    }
 
 
 @app.patch("/api/conversations/{cid}")
@@ -296,8 +309,9 @@ def api_update_conversation(cid: str, body: ConversationUpdate):
 
 
 @app.delete("/api/conversations/{cid}")
-def api_delete_conversation(cid: str):
-    storage.delete_conversation(cid)
+async def api_delete_conversation(cid: str):
+    await turns.stop(cid)
+    await asyncio.to_thread(storage.delete_conversation, cid)
     return {"ok": True}
 
 
@@ -310,9 +324,10 @@ def api_search(q: str = ""):
 
 
 @app.delete("/api/conversations/{cid}/rewind/{message_id}")
-def api_rewind(cid: str, message_id: str):
+async def api_rewind(cid: str, message_id: str):
     """Delete the given message and everything after it. Used by retry."""
-    storage.rewind_from(cid, message_id)
+    await turns.stop(cid)
+    await asyncio.to_thread(storage.rewind_from, cid, message_id)
     return {"ok": True}
 
 
@@ -624,7 +639,11 @@ async def api_tts(message_id: str):
 # --- Chat (SSE) ------------------------------------------------------------
 @app.post("/api/chat")
 async def api_chat(body: ChatRequest):
+    """Start a turn and stream it. The turn runs on its own (see turns.py):
+    this response is only a view of it, and closing it stops nothing."""
     cid = body.conversation_id
+    if cid and turns.get(cid):
+        raise HTTPException(409, "This chat is still answering. Wait for it or stop it first.")
     if not cid or not storage.get_conversation(cid):
         title = (
             body.message[:60]
@@ -635,24 +654,47 @@ async def api_chat(body: ChatRequest):
 
     registry = build_registry(mcp_manager.tools)
 
-    async def event_stream():
+    async def turn_events():
         # First event carries the (possibly new) conversation id.
-        yield _sse({"type": "conversation", "id": cid})
+        yield {"type": "conversation", "id": cid}
         # A conversation on a retired provider moves to the default model
         # (persisted); tell the client when that happened.
         provider, model, effort = await resolve_for_turn(cid, body.provider, body.model, body.effort)
         if provider != body.provider or model != body.model:
-            yield _sse({"type": "model", "provider": provider, "model": model, "effort": effort})
+            yield {"type": "model", "provider": provider, "model": model, "effort": effort}
         async for event in run_turn(
             cid, provider, model, body.message, registry,
             images=body.images, think=body.think, effort=effort,
             docs=body.docs,
             research_mode=body.research,
         ):
-            yield _sse(event)
+            yield event
+
+    return _stream_turn(turns.start(cid, turn_events()))
+
+
+@app.get("/api/chat/{cid}/stream")
+async def api_chat_stream(cid: str):
+    """Watch a running turn from its start: a reopened page or a client whose
+    connection dropped. 404 once it's over; the stored messages have it then."""
+    turn = turns.get(cid)
+    if turn is None:
+        raise HTTPException(404, "no reply is running in this conversation")
+    return _stream_turn(turn)
+
+
+@app.post("/api/chat/{cid}/stop")
+async def api_chat_stop(cid: str):
+    return {"stopped": await turns.stop(cid)}
+
+
+def _stream_turn(turn: turns.Turn) -> StreamingResponse:
+    async def frames():
+        async for event in turn.watch():
+            yield ": ping\n\n" if event is None else _sse(event)
 
     return StreamingResponse(
-        event_stream(),
+        frames(),
         media_type="text/event-stream",
         headers={"Cache-Control": "no-cache", "X-Accel-Buffering": "no"},
     )

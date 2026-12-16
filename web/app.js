@@ -14,7 +14,7 @@ const state = {
   providers: [],
   models: [],
   modelContext: {},    // {providerId: {modelId: maxContextLength}}
-  effortLevels: {},   // {providerId: [effort level, ...]} — empty when unsupported
+  effortLevels: {},   // {providerId: [effort level, ...]} for models that don't list their own
   effort: null,       // currently-selected reasoning effort (null when n/a)
   defaultModel: null,  // {provider, model, effort} a new conversation starts on (server-resolved)
   promptTokens: null,  // last-reported prompt-token count for the open conversation
@@ -76,12 +76,21 @@ $("#think-toggle").onclick = () => {
   renderEffort();
 };
 
-// Reasoning-effort selector: only shown for providers that support it, and only
+// The effort levels a model takes: its own when the endpoint lists them, else
+// the endpoint's usual ones. `fallback` is what applies when nothing is chosen.
+function effortsFor(pid, model) {
+  const p = state.providers.find((x) => x.id === pid);
+  const own = p && p.model_efforts && p.model_efforts[model];
+  if (own) return { levels: own.levels, fallback: own.default };
+  return { levels: state.effortLevels[pid] || [], fallback: null };
+}
+
+// Reasoning-effort selector: only shown for models that support it, and only
 // when thinking is on. Persisted per provider alongside the model choice.
 function renderEffort() {
   const sel = $("#effort");
   const pid = $("#provider").value;
-  const levels = state.effortLevels[pid] || [];
+  const { levels, fallback } = effortsFor(pid, $("#model").value.trim());
   if (!levels.length || !state.think) {
     sel.hidden = true;
     state.effort = null;
@@ -96,7 +105,7 @@ function renderEffort() {
     sel.appendChild(o);
   });
   const saved = loadPref(effortKey(pid));
-  sel.value = levels.includes(saved) ? saved : levels[0];
+  sel.value = [saved, fallback, "high"].find((l) => levels.includes(l)) || levels[0];
   state.effort = sel.value;
 }
 $("#effort").addEventListener("change", () => {
@@ -105,8 +114,9 @@ $("#effort").addEventListener("change", () => {
 });
 
 // --- Providers --------------------------------------------------------------
-async function loadProviders() {
-  const data = await fetch("/api/providers").then((r) => r.json());
+// `refresh` makes the server ask the endpoint again instead of using its cache.
+async function loadProviders(refresh) {
+  const data = await fetch("/api/providers" + (refresh ? "?refresh=true" : "")).then((r) => r.json());
   state.providers = data.providers;
   state.defaultModel = data.default || null;
   // Build per-provider {modelId: contextLength} + effort-level lookups.
@@ -212,6 +222,7 @@ function currentMaxContext() {
 
 function renderCtxMeter() {
   updateModelChip();  // renderCtxMeter runs on every selection change — the chip rides along
+  renderEffort();     // …and so do the effort levels, which differ per model
   const meter = $("#ctx-meter");
   if (!meter) return;
   const max = currentMaxContext();
@@ -546,7 +557,7 @@ function confirmDialog(message, okLabel = "Delete") {
 function convRow(c) {
   const item = el("div", "conv");
   if (c.id === state.conversationId) item.classList.add("active");
-  if (state.streaming && c.id === state.streamConvId) item.classList.add("streaming");
+  if (liveConvs.has(c.id)) item.classList.add("streaming");
   const title = el("span", "title");
   const full = c.title || "Untitled";
   title.textContent = full;
@@ -593,8 +604,16 @@ function saveGrpCollapsed(o) {
   try { localStorage.setItem("harness.groupsCollapsed", JSON.stringify(o)); } catch (_) {}
 }
 
+// Conversations with a reply running on the server, whether or not this page is
+// watching it; while there are any, the list refreshes itself to clear the dot.
+let liveConvs = new Set();
+let liveRefresh = null;
+
 async function loadConversations() {
   const data = await fetch("/api/conversations").then((r) => r.json());
+  liveConvs = new Set(data.live || []);
+  clearTimeout(liveRefresh);
+  if (liveConvs.size) liveRefresh = setTimeout(() => loadConversations().catch(() => {}), 10000);
   convCache = data.conversations || [];
   const groups = data.groups || [];  // first-class: includes empty groups
   groupCache = groups.map((g) => g.name);
@@ -930,6 +949,7 @@ document.addEventListener("keydown", (e) => {
 });
 
 async function openConversation(id) {
+  detachTurn();
   showPage(null);
   state.conversationId = id;
   $("#view-label").textContent = "Conversation";
@@ -941,17 +961,28 @@ async function openConversation(id) {
     fetch(`/api/conversations/${id}`).then((r) => r.json()),
     loadProviders(),
   ]);
+  if (state.conversationId !== id || state.abort) return;  // moved on while loading
   state.promptTokens = (data.conversation && data.conversation.prompt_tokens) || null;
   if (state.defaultModel) {
     applyModelSelection(state.defaultModel.provider, state.defaultModel.model, state.defaultModel.effort);
   }
   $("#messages").innerHTML = "";
   state.stick = true;  // opening a chat lands at the latest message
-  renderHistory(data.messages);
-  setMainEmpty(data.messages.length === 0);
+  let messages = data.messages || [];
+  if (data.live) {
+    // A reply is running: its stream replays everything after the user message.
+    const i = messages.findIndex((m) => m.id === data.live.user_message_id);
+    if (i >= 0) messages = messages.slice(0, i + 1);
+  }
+  renderHistory(messages);
+  setMainEmpty(messages.length === 0);
   updateScrollJump();
   renderCtxMeter();
   loadConversations();
+  if (data.live) {
+    followTurn((signal) => fetch(`/api/chat/${id}/stream`, { signal }),
+      `${data.conversation.provider}/${data.conversation.model}`, true);
+  }
 }
 
 const EMPTY_STATE = `
@@ -983,6 +1014,7 @@ $("#messages").addEventListener("click", (e) => {
 });
 
 function newChat() {
+  detachTurn();
   showPage(null);
   state.conversationId = null;
   $("#view-label").textContent = "New conversation";
@@ -1734,7 +1766,9 @@ let micRec = null;   // active MediaRecorder while recording
 })();
 
 // --- Sending / streaming ----------------------------------------------------
-// While streaming the send button is a stop control — submitting aborts the turn.
+// A turn runs on the server by itself; the page only watches it. Leaving the
+// chat, closing the tab or losing the connection just ends the watching. While
+// streaming the send button is a stop control, which really ends the turn.
 $("#composer").addEventListener("submit", (e) => {
   e.preventDefault();
   if (state.streaming) stopStream(); else send();
@@ -1743,9 +1777,41 @@ $("#input").addEventListener("keydown", (e) => {
   if (e.key === "Enter" && !e.shiftKey && !e.isComposing) { e.preventDefault(); if (!state.streaming) send(); }
 });
 
-// Abort the in-flight stream regardless of where it is (thinking, tools, tokens).
-function stopStream() {
-  if (state.abort) { state.abort.abort(); state.abort = null; }
+// End the running turn wherever it is (thinking, tools, tokens). The stream then
+// closes with a "stopped" event.
+async function stopStream() {
+  if (!state.streamConvId) { state.stopWanted = true; return; }  // new chat: id not in yet
+  setStatus("Stopping…");
+  try {
+    const r = await fetch(`/api/chat/${state.streamConvId}/stop`, { method: "POST" });
+    if (!r.ok) throw new Error(`HTTP ${r.status}`);
+  } catch (err) { setStatus("Couldn't stop: " + err.message); }
+}
+
+// Stop watching the current turn; it carries on without us.
+function detachTurn() {
+  const watching = state.abort;
+  if (!watching) return;
+  state.abort = null;
+  state.streamConvId = null;
+  setStreaming(false);
+  setTraceLive(false);
+  watching.abort();
+}
+
+// The connection dropped mid-turn (laptop slept, network blip). Reopen the chat
+// once the server answers: it shows the finished reply, or resumes watching.
+async function reconnectTurn(id) {
+  for (let wait = 1000; state.conversationId === id && !state.abort; wait = Math.min(wait * 2, 15000)) {
+    setStatus("Connection lost. The reply is still running; reconnecting…");
+    await new Promise((r) => setTimeout(r, wait));
+    if (state.conversationId !== id || state.abort) return;
+    try {
+      await openConversation(id);
+      if (!state.abort) setStatus("");
+      return;
+    } catch (_) { /* still offline */ }
+  }
 }
 // Grow the composer with its content, up to ~10 lines (matches the CSS
 // max-height); past that it scrolls internally. Once the text overflows the
@@ -1809,9 +1875,6 @@ async function send(providedText, providedImages, providedDocs) {
     : state.attachments.filter((a) => a.kind === "doc" && a.url).map((a) => ({ url: a.url, name: a.name }));
   if (!text && !images.length && !docs.length) return;
   if (!provider || !model) { setStatus("Pick a provider and model first."); setModelMenu(true); return; }
-  // What actually answers this turn — updated if the server falls back.
-  let turnModel = `${provider}/${model}`;
-
   state.stick = true;  // a turn you just started should follow the new output
   addMessageBubble("user", text, images, null, null, null, docs);
   if (!isRetry) {
@@ -1820,17 +1883,28 @@ async function send(providedText, providedImages, providedDocs) {
     state.attachments = [];
     renderAttachments();  // also refreshes send-button visibility
   }
+  await followTurn((signal) => fetch("/api/chat", {
+    method: "POST",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify({ conversation_id: state.conversationId, provider, model, message: text, images: images.length ? images : null, docs: docs.length ? docs : null, think: state.think, effort: state.think ? (state.effort || null) : null, research: state.research }),
+    signal,
+  }), `${provider}/${model}`);
+}
+
+// Render a turn's event stream into the open chat until it ends. `request` opens
+// the stream: a new message, or a turn that was already running. `turnModel` is
+// what answers it, updated if the server falls back; `resumed` marks a turn known
+// to exist, so failing to open its stream means reload, not a failed send.
+async function followTurn(request, turnModel, resumed = false) {
+  state.stopWanted = false;
   setStreaming(true);
   setMainEmpty(false);
   resetTrace();
   setTraceLive(true);
 
-  // Track which conversation this stream belongs to. If the user clicks another
-  // chat in the sidebar, we mark the stream "backgrounded" — events keep being
-  // consumed (so the backend finishes cleanly) but stop touching the DOM.
-  let streamConvId = state.conversationId;
-  state.streamConvId = streamConvId;
-  let streamBackgrounded = false;
+  // Opening another chat detaches this watcher (detachTurn), so while it is the
+  // current one its conversation is the one on screen.
+  state.streamConvId = state.conversationId;
 
   const toolBlocks = {};
   // Tools still running this turn (id → name). Read-only tools run in
@@ -1910,16 +1984,19 @@ async function send(providedText, providedImages, providedDocs) {
 
   const controller = new AbortController();
   state.abort = controller;
-  let aborted = false;
+  const watching = () => state.abort === controller;
+  let started = false, ended = false;  // got any event / got the closing one
+  // The server pings a quiet stream every 15s, so a long silence means the
+  // connection is dead even if the browser hasn't noticed (common after sleep).
+  let lastData = Date.now();
+  const watchdog = setInterval(() => { if (Date.now() - lastData > 50000) controller.abort(); }, 5000);
 
   try {
-    const resp = await fetch("/api/chat", {
-      method: "POST",
-      headers: { "Content-Type": "application/json" },
-      body: JSON.stringify({ conversation_id: state.conversationId, provider, model, message: text, images: images.length ? images : null, docs: docs.length ? docs : null, think: state.think, effort: state.think ? (state.effort || null) : null, research: state.research }),
-      signal: controller.signal,
-    });
-    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const resp = await request(controller.signal);
+    if (!resp.ok) {
+      const detail = await resp.json().then((d) => d.detail, () => null);
+      throw new Error(detail || `HTTP ${resp.status}`);
+    }
 
     const reader = resp.body.getReader();
     const decoder = new TextDecoder();
@@ -1927,28 +2004,36 @@ async function send(providedText, providedImages, providedDocs) {
 
     while (true) {
       const { value, done } = await reader.read();
-      if (done) break;
+      if (done || !watching()) break;
+      lastData = Date.now();
       buf += decoder.decode(value, { stream: true });
       const frames = buf.split("\n\n");
       buf = frames.pop();
       for (const frame of frames) {
-        const line = frame.replace(/^data: /, "").trim();
-        if (!line) continue;
-        const ev = JSON.parse(line);
+        if (!frame.startsWith("data: ")) continue;  // a ping
+        const ev = JSON.parse(frame.slice(6));
+        started = true;
+        if (["done", "error", "stopped"].includes(ev.type)) ended = true;
         handleEvent(ev);
       }
     }
   } catch (err) {
-    if (err.name === "AbortError") aborted = true;
-    else setStatus("Error: " + err.message);
+    // Before any event nothing says the server has the message, so just report
+    // it. After that a failure is a lost connection, handled below.
+    if (watching() && !started && !resumed) setStatus("Error: " + err.message);
   } finally {
-    state.abort = null;
-    finalizeMetrics();
-    setTraceLive(false);
-    setStreaming(false);
-    if (aborted) setStatus("stopped");
-    state.streamConvId = null;
-    loadConversations();
+    clearInterval(watchdog);
+    clearInterval(liveTimer);
+    if (watching()) {
+      const id = state.streamConvId;
+      finalizeMetrics();
+      setTraceLive(false);
+      setStreaming(false);
+      state.abort = null;
+      state.streamConvId = null;
+      if ((started || resumed) && !ended && id) reconnectTurn(id);
+      else loadConversations().catch(() => {});
+    }
   }
 
   function endThinking() {
@@ -1961,15 +2046,11 @@ async function send(providedText, providedImages, providedDocs) {
   }
 
   function handleEvent(ev) {
-    // The conversation event must always be processed (it tells us the cid for
-    // brand-new chats) and shouldn't be affected by backgrounding.
+    // Tells us the id of a brand-new chat.
     if (ev.type === "conversation") {
-      if (!state.conversationId) state.conversationId = ev.id;
-      if (streamConvId !== state.conversationId) {
-        streamConvId = state.conversationId;
-        state.streamConvId = streamConvId;
-        loadConversations();  // refresh sidebar so the streaming dot shows
-      }
+      state.conversationId = state.streamConvId = ev.id;
+      loadConversations();  // refresh sidebar so the streaming dot shows
+      if (state.stopWanted) stopStream();
       return;
     }
 
@@ -1978,21 +2059,6 @@ async function send(providedText, providedImages, providedDocs) {
     if (ev.type === "user_message") {
       const userWraps = document.querySelectorAll("#messages > .msg.user");
       if (userWraps.length) userWraps[userWraps.length - 1].dataset.msgId = ev.id;
-      return;
-    }
-
-    // If the user has switched to another conversation, stop rendering. The
-    // backend stream continues; we just detach from the DOM. Once backgrounded,
-    // we stay backgrounded to avoid duplicates with the reloaded history.
-    if (!streamBackgrounded && state.conversationId !== streamConvId) {
-      streamBackgrounded = true;
-    }
-    if (streamBackgrounded) {
-      // When the stream completes, auto-refresh if the user is back on this chat
-      // so they see the final persisted state instead of a stale snapshot.
-      if (ev.type === "done" && state.conversationId === streamConvId) {
-        openConversation(streamConvId);
-      }
       return;
     }
 
@@ -2067,6 +2133,12 @@ async function send(providedText, providedImages, providedDocs) {
         showRunningTools();
         break;
       }
+      case "stopped":
+        endThinking();
+        runningTools.clear();
+        setTraceTool(false);
+        setStatus("stopped");
+        break;
       case "error":
         endThinking();
         runningTools.clear();
@@ -2588,6 +2660,53 @@ function initialValue(spec) {
   return String(spec.value ?? "");
 }
 
+// [value, label] options for a setting picked from the endpoint's own lists, or
+// null for an ordinary field. A long model catalog (OpenRouter's hundreds) keeps
+// the type-to-search box instead.
+const MODEL_SELECT_MAX = 50;
+function settingChoices(spec) {
+  const p = state.providers[0];
+  if (!p || !p.models.length) return null;
+  if (spec.key === "DEFAULT_MODEL") {
+    if (p.models.length > MODEL_SELECT_MAX) return null;
+    return [["", "First one listed"], ...p.models.map((m) => {
+      const ctx = (p.model_context || {})[m];
+      const notes = [ctx && `${fmtCtx(ctx)} context`, (p.loaded || []).includes(m) && "loaded"].filter(Boolean);
+      return [m, m + (notes.length ? ` · ${notes.join(" · ")}` : "")];
+    })];
+  }
+  if (spec.key === "DEFAULT_EFFORT") {
+    const field = $("#set-DEFAULT_MODEL");
+    const saved = (settingsSpecs.find((s) => s.key === "DEFAULT_MODEL") || {}).value;
+    const model = (field ? field.value.trim() : saved) || p.models[0];
+    const { levels, fallback } = effortsFor(p.id, model);
+    return [["", fallback ? `Model decides (${fallback})` : "Model decides"], ...levels.map((l) => [l, l])];
+  }
+  return null;
+}
+
+function fillChoices(select, choices, value) {
+  select.innerHTML = "";
+  // A stored value the endpoint doesn't offer stays visible instead of silently
+  // turning into another one.
+  if (!choices.some(([v]) => v === value)) choices = [...choices, [value, `${value} · not listed`]];
+  choices.forEach(([v, label]) => {
+    const o = el("option");
+    o.value = v;
+    o.textContent = label;
+    select.appendChild(o);
+  });
+  select.value = value;
+}
+
+// The effort levels follow the model chosen in the form, before it is saved.
+function refreshEffortChoices() {
+  const field = $("#set-DEFAULT_EFFORT");
+  const spec = settingsSpecs.find((s) => s.key === "DEFAULT_EFFORT");
+  const choices = spec && settingChoices(spec);
+  if (field && field.tagName === "SELECT" && choices) fillChoices(field, choices, field.value);
+}
+
 function settingsField(spec) {
   const row = el("div", "settings-row");
   const label = el("label", "settings-label");
@@ -2595,8 +2714,13 @@ function settingsField(spec) {
   label.htmlFor = `set-${spec.key}`;
   row.appendChild(label);
 
-  const input = el("input");
-  if (spec.type === "bool") {
+  // The model and its effort are picked from what the endpoint offers.
+  const choices = settingChoices(spec);
+  const input = el(choices ? "select" : "input");
+  if (choices) {
+    fillChoices(input, choices, spec.value ?? "");
+    if (spec.key === "DEFAULT_MODEL") input.addEventListener("change", refreshEffortChoices);
+  } else if (spec.type === "bool") {
     input.type = "checkbox";
     input.checked = !!spec.value;
   } else if (spec.secret) {
@@ -2619,7 +2743,8 @@ function settingsField(spec) {
   input.dataset.initial = initialValue(spec);
   input.className = "settings-input";
   row.appendChild(input);
-  if (spec.key === "DEFAULT_MODEL") {
+  if (spec.key === "DEFAULT_MODEL" && !choices) {
+    input.addEventListener("change", refreshEffortChoices);
     // Suggest the endpoint's models (already narrowed by MODEL_FILTER); the
     // browser filters them as you type, and any free-typed id still saves.
     const list = el("datalist");
@@ -2725,7 +2850,14 @@ async function saveSettings() {
   // and the model suggestions here (a new filter, key or URL) with them.
   await loadProviders();
   renderSettings();
-  settingsMessage(data.changed.length ? `Saved — ${data.changed.length} setting(s) applied.` : "No changes.");
+  let note = data.changed.length ? `Saved — ${data.changed.length} setting(s) applied.` : "No changes.";
+  // A new endpoint rarely serves the old one's default model.
+  const p = state.providers[0];
+  const def = (settingsSpecs.find((s) => s.key === "DEFAULT_MODEL") || {}).value;
+  if (data.changed.some((k) => k.startsWith("LLM_")) && p && p.models.length && def && !p.models.includes(def)) {
+    note += ` This endpoint doesn't list ${def}: pick a default under Models.`;
+  }
+  settingsMessage(note);
 }
 
 async function resetSettings(keys) {
@@ -2769,7 +2901,7 @@ $("#show-settings").onclick = async () => {
   showPage("settings");
   settingsMessage("");
   // Providers first: the Default model field suggests the endpoint's models.
-  try { await loadProviders(); await loadSettings(); }
+  try { await loadProviders(true); await loadSettings(); }
   catch (err) { settingsMessage(err.message, true); }
 };
 $("#settings-save").onclick = saveSettings;

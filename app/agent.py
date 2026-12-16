@@ -25,10 +25,12 @@ import openai
 from . import docs, storage, wiki
 from .config import (
     UPLOADS_DIR,
+    fit_effort,
     get_provider,
     is_openrouter,
     resolve_default_model,
     settings,
+    supported_efforts,
 )
 from .providers import client_for
 from .research import RESEARCH_MODE_PREAMBLE, research_tools, set_origin as set_research_origin
@@ -202,12 +204,15 @@ def reasoning_extra_body(
       `session_id` (the conversation id) pins a conversation to one upstream
       host so its cache stays warm; OPENROUTER_PROVIDERS instead restricts
       every request to the listed hosts.
-    - Anything else: OpenAI's standard `reasoning_effort`, sent only when
-      thinking is on with an effort chosen; servers that lack it ignore it.
+    - Anything else: OpenAI's standard `reasoning_effort`, sent when thinking is
+      on with an effort chosen, or as "none" to turn it off on a model that
+      lists that level; servers that lack it ignore it.
+    An effort the model doesn't list becomes the nearest one it does.
     Shared by the web turn (run_turn) and the Discord turn."""
     spec = get_provider(provider)
     if spec is None:
         return {}
+    effort = fit_effort(model, effort)
     if is_openrouter(spec.base_url()):
         reasoning: dict[str, Any] = {"enabled": think}
         if think and effort:
@@ -221,6 +226,8 @@ def reasoning_extra_body(
         if hosts:
             body["provider"] = {"order": hosts, "allow_fallbacks": False}
         return body
+    if not think and "none" in (supported_efforts(model) or []):
+        return {"reasoning_effort": "none"}
     return {"reasoning_effort": effort} if think and effort else {}
 
 

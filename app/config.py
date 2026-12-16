@@ -105,8 +105,10 @@ def is_openrouter(base_url: str) -> bool:
 
 
 def probe_models(base_url: str, api_key: str | None, timeout: float = 4.0) -> list[dict] | None:
-    """Return [{id, context}] if the OpenAI-compatible /models endpoint responds,
-    else None. `context` is the model's max context window when reported.
+    """Return [{id, context, efforts, default_effort, loaded}] if the
+    OpenAI-compatible /models endpoint responds, else None. `context` is the
+    model's max context window when reported; for the rest see `_efforts_of`
+    and `_loaded`.
 
     Uncached, so the settings UI can use it to validate a base URL + key before
     they are saved."""
@@ -118,14 +120,16 @@ def probe_models(base_url: str, api_key: str | None, timeout: float = 4.0) -> li
         resp.raise_for_status()
         data = resp.json().get("data", [])
         models = [
-            {"id": m["id"], "context": _context_of(m)}
+            {"id": m["id"], "context": _context_of(m), **_efforts_of(m), "loaded": _loaded(m)}
             for m in data
             if "id" in m
         ]
+        # Entries that already state the window being served need no /props call.
+        unserved = {m["id"] for m in data if "id" in m and not _states_served_context(m)}
     except Exception:
         return None
     if not is_openrouter(base_url):
-        _fill_served_context(base_url, headers, models, timeout)
+        _fill_served_context(base_url, headers, models, unserved, timeout)
     return models
 
 
@@ -138,13 +142,16 @@ def _props_ctx(props: dict) -> int | None:
     return None
 
 
-def _fill_served_context(base_url: str, headers: dict, models: list[dict], timeout: float) -> None:
+def _fill_served_context(
+    base_url: str, headers: dict, models: list[dict], unserved: set[str], timeout: float,
+) -> None:
     """llama.cpp-style servers list only the model's *training* context on
     /models (meta.n_ctx_train), or nothing at all; the window actually usable is
     the server's configured n_ctx, reported by /props at the server root (per
     model with ?model= in router mode). Prefer that when it answers."""
     root = base_url[:-3] if base_url.endswith("/v1") else base_url
-    for m in models[:8]:  # a local server lists a handful; never fan out widely
+    # A local server lists a handful; never fan out widely.
+    for m in [m for m in models if m["id"] in unserved][:8]:
         params = {"model": m["id"]} if len(models) > 1 else None
         try:
             resp = httpx.get(f"{root}/props", headers=headers, params=params, timeout=timeout)
@@ -163,14 +170,48 @@ class AvailableProvider:
     base_url: str
     models: list[str] = field(default_factory=list)
     model_context: dict[str, int] = field(default_factory=dict)
-    effort_levels: list[str] = field(default_factory=list)
+    effort_levels: list[str] = field(default_factory=list)  # when a model doesn't say
+    # {model: {"levels": [...], "default": level | None}} for models that do say.
+    model_efforts: dict[str, dict] = field(default_factory=dict)
+    loaded: list[str] = field(default_factory=list)  # models a local server has in memory
 
 
-# Reasoning-effort levels offered when thinking is on. OpenRouter normalizes
-# effort across models (a level a model lacks maps to its nearest one); other
+# Reasoning-effort levels offered when thinking is on, for a model whose /models
+# entry doesn't list its own. OpenRouter normalizes effort across models; other
 # servers get OpenAI's standard low/medium/high.
 OPENROUTER_EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"]
 STANDARD_EFFORT_LEVELS = ["low", "medium", "high"]
+
+# Weakest first. "none" is thinking switched off.
+EFFORT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
+
+
+def _efforts_of(m: dict) -> dict:
+    """The effort levels a /models entry says it takes, weakest first. OpenRouter
+    and Basalt both use `reasoning: {supported_efforts, default_effort}`.
+    `efforts` is None when the entry doesn't say, [] for a model that can't reason."""
+    if "reasoning" not in m:
+        return {"efforts": None, "default_effort": None}
+    r = m["reasoning"]
+    if not isinstance(r, dict):
+        return {"efforts": [], "default_effort": None}
+    levels = r.get("supported_efforts")
+    return {
+        "efforts": [e for e in EFFORT_ORDER if e in levels] if isinstance(levels, list) else None,
+        "default_effort": r.get("default_effort"),
+    }
+
+
+def _loaded(m: dict) -> bool:
+    """Whether a local server reports the model as loaded (status.value, as
+    llama.cpp's router and Basalt do). False when it doesn't say."""
+    status = m.get("status")
+    return isinstance(status, dict) and status.get("value") == "loaded"
+
+
+def _states_served_context(m: dict) -> bool:
+    return isinstance(m.get("context_length"), int) or isinstance((m.get("meta") or {}).get("n_ctx"), int)
+
 
 def _context_of(m: dict) -> int | None:
     """Pull a max-context-window value out of a /models entry across providers.
@@ -246,16 +287,24 @@ def _do_fetch_models(provider_id: str, base_url: str, api_key: str | None) -> li
     return fetched
 
 
+# A local server's models come and go (and load and unload), and asking is cheap.
+LOCAL_MODELS_TTL = 60.0
+
+
 def _cached_models(provider_id: str, base_url: str, api_key: str | None) -> list[dict]:
     """The provider's model list, fetched at most once per
-    PROVIDER_MODELS_CACHE_TTL (a day by default). A cold cache fetches
+    PROVIDER_MODELS_CACHE_TTL (a day by default; at most LOCAL_MODELS_TTL for
+    anything but OpenRouter). A cold cache fetches
     synchronously so the first load has a list; an expired entry is served stale
     and refreshed in the background, so the day-boundary expiry never blocks a
     request on a slow cloud /models call."""
     now = time.monotonic()
     cached = _models_cache.get(provider_id)
     if cached is not None:
-        if (now - cached[0]) >= settings.PROVIDER_MODELS_CACHE_TTL:
+        ttl = settings.PROVIDER_MODELS_CACHE_TTL
+        if not is_openrouter(base_url):
+            ttl = min(ttl, LOCAL_MODELS_TTL)
+        if (now - cached[0]) >= ttl:
             _refresh_async(f"models:{provider_id}", lambda: _do_fetch_models(provider_id, base_url, api_key))
         return cached[1]
     fetched = _do_fetch_models(provider_id, base_url, api_key)
@@ -269,12 +318,15 @@ def model_matches_filter(model_id: str) -> bool:
     return not terms or any(t in model_id.lower() for t in terms)
 
 
-def detect_providers() -> list[AvailableProvider]:
+def detect_providers(refresh: bool = False) -> list[AvailableProvider]:
     """The configured endpoint and its cached model catalog, narrowed by
-    MODEL_FILTER — a one-element list, or empty when no base URL is set."""
+    MODEL_FILTER — a one-element list, or empty when no base URL is set.
+    `refresh` asks the endpoint again first (the old list stays if it's down)."""
     base_url = PROVIDER.base_url()
     if not base_url:
         return []
+    if refresh:
+        _do_fetch_models(PROVIDER_ID, base_url, PROVIDER.api_key())
     effort = OPENROUTER_EFFORT_LEVELS if is_openrouter(base_url) else STANDARD_EFFORT_LEVELS
     models = [
         m for m in _cached_models(PROVIDER_ID, base_url, PROVIDER.api_key())
@@ -282,7 +334,35 @@ def detect_providers() -> list[AvailableProvider]:
     ]
     ids = [m["id"] for m in models]
     ctx = {m["id"]: m["context"] for m in models if m["context"]}
-    return [AvailableProvider(PROVIDER_ID, PROVIDER.name(), base_url, ids, ctx, effort)]
+    efforts = {
+        # "none" is the thinking toggle, not a level to pick.
+        m["id"]: {"levels": [e for e in m["efforts"] if e != "none"], "default": m["default_effort"]}
+        for m in models if m["efforts"] is not None
+    }
+    loaded = [m["id"] for m in models if m["loaded"]]
+    return [AvailableProvider(
+        PROVIDER_ID, PROVIDER.name(), base_url, ids, ctx, effort, efforts, loaded,
+    )]
+
+
+def supported_efforts(model: str) -> list[str] | None:
+    """The levels `model` takes ("none" included), or None when unknown. Reads
+    the cached catalog only, so it never waits on the endpoint."""
+    cached = _models_cache.get(PROVIDER_ID)
+    return next((m["efforts"] for m in (cached[1] if cached else []) if m["id"] == model), None)
+
+
+def fit_effort(model: str, effort: str | None) -> str | None:
+    """`effort` as a level `model` takes: the nearest one, the weaker on a tie.
+    Unchanged when the endpoint doesn't list the model's levels."""
+    levels = supported_efforts(model)
+    if not effort or levels is None or effort in levels:
+        return effort
+    usable = [e for e in levels if e != "none"]
+    if not usable or effort not in EFFORT_ORDER:
+        return None
+    want = EFFORT_ORDER.index(effort)
+    return min(usable, key=lambda e: (abs(EFFORT_ORDER.index(e) - want), EFFORT_ORDER.index(e)))
 
 
 def context_window(provider_id: str, model: str) -> int | None:
@@ -323,7 +403,7 @@ def resolve_default_model(
     model = settings.DEFAULT_MODEL or (p.models[0] if p.models else None)
     if not model:
         return None
-    return PROVIDER_ID, model, _blank_to_none(settings.DEFAULT_EFFORT)
+    return PROVIDER_ID, model, fit_effort(model, _blank_to_none(settings.DEFAULT_EFFORT))
 
 
 
@@ -333,5 +413,5 @@ def effort_for(provider: str, model: str) -> str | None:
     if provider != PROVIDER_ID:
         return None
     if not settings.DEFAULT_MODEL or model == settings.DEFAULT_MODEL:
-        return _blank_to_none(settings.DEFAULT_EFFORT)
+        return fit_effort(model, _blank_to_none(settings.DEFAULT_EFFORT))
     return None

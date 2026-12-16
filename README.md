@@ -228,7 +228,10 @@ data/                SQLite DBs + uploads (runtime, gitignored; media lives in
   `read_wiki_page`, `search_wiki`); only an actual wiki edit busts the cache —
   the price of learning, paid once per edit.
 - **Thinking is provider-aware**: OpenRouter via its unified
-  `reasoning: {enabled, effort}`. On tool-call turns the streamed
+  `reasoning: {enabled, effort}`, anything else via `reasoning_effort`. The
+  levels offered are the model's own when `/models` lists them
+  (`reasoning.supported_efforts`, as OpenRouter and Basalt do), else low /
+  medium / high; an effort the model lacks is sent as the nearest it has. On tool-call turns the streamed
   `reasoning_details` are replayed so Claude keeps its signed thinking blocks.
   Reasoning is read back from whichever
   field the provider emits (`reasoning_content` / `reasoning` /
@@ -490,6 +493,12 @@ conversation's upload dir like any media.
 Streaming SSE chat, vanilla JS. **Theme switch** (system / light / dark,
 top-right corner).
 
+- **Replies run on the server** (`app/turns.py`), not in the browser's request:
+  closing the tab, sleeping the computer or opening another chat doesn't stop
+  one. Opening the chat again replays the running turn and follows it live;
+  only the stop button, or deleting or rewinding the chat, ends it. Restarting
+  the bot does cut off whatever is running.
+
 - **Composer**: provider/model **chip** opening a popover (provider select +
   searchable model combobox, last choice remembered); **thinking toggle** +
   effort select; **attachments** — images (attach/paste/drag) and documents
@@ -544,7 +553,7 @@ only the path variables at the end are read from the environment.
 | `LLM_BASE_URL` / `LLM_API_KEY` | The OpenAI-compatible endpoint (default OpenRouter); the key is optional |
 | `OPENROUTER_PROVIDERS` | OpenRouter only: comma-separated upstream hosts to force (e.g. `google-vertex/global`) |
 | `DEFAULT_MODEL` | Model for every new conversation (blank = first model in the endpoint's catalog) |
-| `DEFAULT_EFFORT` | Default reasoning effort (`high`; OpenRouter accepts `low`, `medium`, `high`, `xhigh`, `max`, others `low`–`high`) |
+| `DEFAULT_EFFORT` | Default reasoning effort (`high`; the levels come from the endpoint when it lists them for the model) |
 | `MODEL_FILTER` | Comma-separated substrings; only matching model ids are listed in the pickers (blank = all) |
 | `PROVIDER_MODELS_CACHE_TTL` | Model catalog cache lifetime in seconds (default 86400) |
 | `SEND_RETRIES` / `SEND_RETRY_DELAY` | Same-model retries on transient errors, and the base wait between them |
