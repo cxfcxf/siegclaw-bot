@@ -1,4 +1,5 @@
-"""Web chat turns that outlive the request that started them.
+"""Turns that run in the background and can be watched from the web UI: web
+chats, cron jobs and deep research.
 
 A turn runs in its own task and logs its events; a browser only watches that
 log. So closing the tab, a sleeping laptop or a dropped connection doesn't cut
@@ -104,6 +105,17 @@ async def _run(turn: Turn, events: AsyncIterator[dict[str, Any]]) -> None:
     finally:
         _live.pop(turn.cid, None)
         turn.finish()
+
+
+async def follow(
+    cid: str, events: AsyncIterator[dict[str, Any]],
+) -> AsyncIterator[dict[str, Any]]:
+    """Start a turn and yield its events to the end, for a caller that needs the
+    outcome (cron, deep research) while browsers may be watching the same turn.
+    Ends with a "stopped" event if someone stops it."""
+    async for event in start(cid, events).watch():
+        if event is not None:
+            yield event
 
 
 async def stop(cid: str) -> bool:

@@ -18,7 +18,7 @@ from datetime import datetime
 from typing import Callable
 from zoneinfo import ZoneInfo
 
-from . import storage, wiki
+from . import storage, turns, wiki
 from .config import resolve_default_model, settings
 from .tools.clock import clock_tools
 from .tools.delegate import delegate_tools
@@ -140,11 +140,11 @@ async def _run(cid: str, provider: str, model: str, effort: str | None,
     report = ""
     error: str | None = None
     try:
-        async for ev in run_turn(
+        async for ev in turns.follow(cid, run_turn(
             cid, provider, model, question, _research_registry(),
             think=True, effort=effort, preamble=RESEARCH_PREAMBLE,
             max_iterations=settings.RESEARCH_MAX_ITERATIONS,
-        ):
+        )):
             et = ev.get("type")
             if et == "token":
                 report += ev.get("text", "")
@@ -152,11 +152,14 @@ async def _run(cid: str, provider: str, model: str, effort: str | None,
                 report = ""  # pre-tool narration / cut-off text isn't the report
             elif et == "error":
                 error = ev.get("message")
+            elif et == "stopped":
+                error = "stopped before it finished"
     except Exception as e:
         error = f"{type(e).__name__}: {e}"
     if error:
         log.warning("research %s failed: %s", cid, error)
-        storage.add_message(cid, "assistant", content=f"(research run failed: {error})")
+        if storage.get_conversation(cid):  # deleting the chat also stops the run
+            storage.add_message(cid, "assistant", content=f"(research run failed: {error})")
         _note_origin(origin, cid, f"🔬 The deep research failed: {error}")
         if surface == "dm":
             await _dm_owner(f"🔬 **{title}** failed: {error}", cid)

@@ -497,7 +497,9 @@ top-right corner).
   closing the tab, sleeping the computer or opening another chat doesn't stop
   one. Opening the chat again replays the running turn and follows it live;
   only the stop button, or deleting or rewinding the chat, ends it. Restarting
-  the bot does cut off whatever is running.
+  the bot does cut off whatever is running. Cron and deep research runs go
+  through the same path, so they can be watched and stopped the same way; a
+  stopped cron run sends nothing.
 
 - **Composer**: provider/model **chip** opening a popover (provider select +
   searchable model combobox, last choice remembered); **thinking toggle** +

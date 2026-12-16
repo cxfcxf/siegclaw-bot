@@ -174,7 +174,7 @@ body {
 .conv.active { background: var(--surface-2); color: var(--text); }
 .conv.active::before { height: 18px; }
 /* Pulse dot on a conversation that has a stream still running in the background */
-.conv.streaming .title::after {
+.conv.streaming .title::after, .conv-group.streaming .gcount::after {
   content: ""; display: inline-block; width: 6px; height: 6px; border-radius: 50%;
   background: var(--brass); margin-left: 8px; vertical-align: middle;
   box-shadow: 0 0 8px -1px var(--brass); animation: pulse 1.1s ease-in-out infinite;

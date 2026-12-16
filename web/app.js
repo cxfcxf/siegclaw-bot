@@ -609,11 +609,20 @@ function saveGrpCollapsed(o) {
 let liveConvs = new Set();
 let liveRefresh = null;
 
+// Unprompted refresh: leaves the list alone while a title is being edited in it.
+function refreshSidebar() {
+  clearTimeout(liveRefresh);
+  if ($("#conversations .conv-edit")) { liveRefresh = setTimeout(refreshSidebar, 10000); return; }
+  loadConversations().catch(() => {});
+}
+// Cron jobs start on their own, so look again when the user comes back.
+document.addEventListener("visibilitychange", () => { if (!document.hidden) refreshSidebar(); });
+
 async function loadConversations() {
   const data = await fetch("/api/conversations").then((r) => r.json());
   liveConvs = new Set(data.live || []);
   clearTimeout(liveRefresh);
-  if (liveConvs.size) liveRefresh = setTimeout(() => loadConversations().catch(() => {}), 10000);
+  if (liveConvs.size) liveRefresh = setTimeout(refreshSidebar, 10000);
   convCache = data.conversations || [];
   const groups = data.groups || [];  // first-class: includes empty groups
   groupCache = groups.map((g) => g.name);
@@ -635,6 +644,8 @@ async function loadConversations() {
     h.innerHTML = `<span class="tri">▾</span>${FOLDER_ICON}<span class="gname"></span><span class="gcount"></span><button class="gact kebab" type="button" title="Options">${KEBAB_ICON}</button>`;
     h.querySelector(".gname").textContent = g.name;
     h.querySelector(".gcount").textContent = items.length || "empty";
+    // A folder may be closed: show on its header that a run inside is live.
+    if (items.some((c) => liveConvs.has(c.id))) h.classList.add("streaming");
     h.tabIndex = 0;
     h.setAttribute("aria-expanded", String(!isCollapsed));
     h.onkeydown = (e) => {
@@ -2437,6 +2448,7 @@ async function renderJobs() {
     const runBtn = el("button"); runBtn.type = "button"; runBtn.textContent = "Run now";
     runBtn.onclick = async () => {
       runBtn.disabled = true; runBtn.textContent = "Running…";
+      setTimeout(refreshSidebar, 1500);  // its chat is in the sidebar by then, live
       try { await fetch(`/api/jobs/${j.id}/run`, { method: "POST" }); }
       finally { renderJobs(); }
     };

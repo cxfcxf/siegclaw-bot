@@ -16,7 +16,7 @@ from zoneinfo import ZoneInfo
 
 import discord
 
-from . import storage, wiki
+from . import storage, turns, wiki
 from .agent import run_turn
 from .config import resolve_default_model, settings
 from .cronutil import next_run_after
@@ -133,10 +133,10 @@ class Scheduler:
         result = ""
         turn_error: str | None = None
         try:
-            async for ev in run_turn(
+            async for ev in turns.follow(cid, run_turn(
                 cid, provider, model, job["prompt"], registry,
                 think=True, effort=effort, preamble=CRON_PREAMBLE,
-            ):
+            )):
                 et = ev.get("type")
                 if et == "token":
                     result += ev.get("text", "")
@@ -149,6 +149,8 @@ class Scheduler:
                     result = ""
                 elif et == "error":
                     turn_error = ev.get("message")
+                elif et == "stopped":
+                    return "error", "Stopped before it finished; nothing was sent."
         except Exception as e:
             log.warning("job %s failed: %s", job["id"], e)
             return "error", f"Job failed: {type(e).__name__}: {e}"
