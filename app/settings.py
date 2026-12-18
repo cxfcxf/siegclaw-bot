@@ -128,13 +128,15 @@ SPECS: tuple[Spec, ...] = (
        " hits it is usually stuck repeating itself: it is dropped and the model"
        " is asked once more to answer directly, with reasoning off. 0 = no cap.",
        minimum=0, maximum=1_000_000),
-    _i("CONTEXT_CLEAR_TRIGGER", 100_000, "agent", "Clear old tool results after (chars)",
+    _i("CONTEXT_CLEAR_TRIGGER", 400_000, "agent", "Clear old tool results after (chars)",
        "Once the tool results still in a conversation exceed this many"
        " characters, older ones are replaced by a short stub before the next"
-       " model call (the stored chat keeps them). 0 never clears.",
+       " model call (the stored chat keeps them). A model with a small context"
+       " clears sooner, at about a quarter of it. 0 never clears.",
        minimum=0),
     _i("CONTEXT_KEEP_TOOL_RESULTS", 4, "agent", "Tool results kept when clearing",
-       "The newest results that always stay in full.", minimum=0, maximum=100),
+       "The newest results that always stay in full. Short results and those of"
+       " the latest step stay too.", minimum=0, maximum=100),
     _i("SYSTEM_PROMPT_REFRESH_IDLE", 300, "agent", "Refresh system prompt after idle (s)",
        "A conversation keeps the system prompt (wiki home + index) it started"
        " with, so wiki edits made along the way don't invalidate the prompt"

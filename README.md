@@ -212,10 +212,14 @@ data/                SQLite DBs + uploads (runtime, gitignored; media lives in
   their defaults, and arguments a tool doesn't have are ignored with a note to
   the model. Tools that change something (`strict=True`: shell, file and wiki
   writes, jobs) refuse unknown arguments instead. MCP arguments pass untouched.
+- **Thinking is kept within a turn**: the model gets its own reasoning back
+  between tool calls, in the form the server sent it (`reasoning_content`, or
+  OpenRouter's `reasoning_details`), and not once the turn is over.
 - **Old tool results are cleared**: before each model call, once the tool
-  results still in context pass `CONTEXT_CLEAR_TRIGGER` characters, all but the
-  newest `CONTEXT_KEEP_TOOL_RESULTS` are replaced by a one-line stub (the stored
-  chat keeps them). The clearing point only ever moves forward, in jumps, so
+  results still in context pass `CONTEXT_CLEAR_TRIGGER` characters (or about a
+  quarter of the model's context, if that is less), all but the newest
+  `CONTEXT_KEEP_TOOL_RESULTS` are replaced by a one-line stub (the stored chat
+  keeps them). Short results, and all results of the latest step, stay. The clearing point only ever moves forward, in jumps, so
   the prompt cache survives between jumps.
 - **Sub-agents**: the `delegate` tool hands a self-contained reading task to a
   helper running the same loop with only web + clock tools, on the default

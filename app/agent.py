@@ -25,6 +25,7 @@ import openai
 from . import docs, storage, wiki
 from .config import (
     UPLOADS_DIR,
+    context_window,
     fit_effort,
     get_provider,
     is_openrouter,
@@ -324,7 +325,7 @@ def _to_api_messages(history: list[dict[str, Any]]) -> list[dict[str, Any]]:
     model reads the document as part of the question, every turn.
 
     Stored `reasoning` is display-only and dropped: earlier turns' thinking is
-    never replayed, only the current turn's (see `_merge_reasoning_details`)."""
+    never replayed, only the current turn's (see `agent_loop`)."""
     drop = ("images", "reasoning", "model", "audio", "docs")  # non-API display fields
     out: list[dict[str, Any]] = []
     for msg in history:
@@ -489,35 +490,59 @@ _DUPLICATE_CALL = (
 )
 
 
-def clear_old_tool_results(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
+# Tool results up to this many characters are never cleared: dropping them frees
+# next to nothing and costs a whole model call to get them back.
+SMALL_RESULT_CHARS = 2500
+
+# Limit used when the model's context size is unknown.
+_UNKNOWN_CONTEXT_TRIGGER = 100_000
+
+
+def clear_trigger(context: int | None) -> int:
+    """CONTEXT_CLEAR_TRIGGER, lowered for a model whose context is too small for
+    it: results may fill about a quarter of the window (at ~3 chars a token)."""
+    trigger = settings.CONTEXT_CLEAR_TRIGGER
+    return min(trigger, context * 3 // 4 if context else _UNKNOWN_CONTEXT_TRIGGER)
+
+
+def clear_old_tool_results(
+    messages: list[dict[str, Any]], context: int | None = None,
+) -> list[dict[str, Any]]:
     """The messages as sent to the model, with stale tool results replaced by a
     stub so a long tool-heavy conversation doesn't drag every page it ever read
     into every later call.
 
     Walking the results oldest-first, whenever the still-uncleared ones exceed
-    CONTEXT_CLEAR_TRIGGER characters, all but the newest CONTEXT_KEEP_TOOL_RESULTS
-    are cleared. The boundary depends only on the results seen so far, so
+    `clear_trigger(context)` characters, all but the newest
+    CONTEXT_KEEP_TOOL_RESULTS are cleared. Small results stay, and so does every
+    result of the latest step, however many there are: the model hasn't seen
+    those yet. The boundary depends only on the results seen so far, so
     appending messages never moves it backwards: it advances in occasional
     jumps, and the prompt cache survives everywhere except right after a jump.
     The stored conversation is untouched; this is a view."""
-    trigger = settings.CONTEXT_CLEAR_TRIGGER
+    trigger = clear_trigger(context)
     if trigger <= 0:
         return messages
     keep = settings.CONTEXT_KEEP_TOOL_RESULTS
     idx = [i for i, m in enumerate(messages) if m.get("role") == "tool"]
     sizes = [len(messages[i].get("content") or "") for i in idx]
+    sizes = [0 if size <= SMALL_RESULT_CHARS else size for size in sizes]
     boundary = 0  # tool results before this position are cleared
+    step = 0  # position of the first result of the step being walked
     live = 0
     for n, size in enumerate(sizes):
+        if n and idx[n] != idx[n - 1] + 1:
+            step = n
         live += size
         if live > trigger:
-            new_boundary = max(boundary, n + 1 - keep)
+            new_boundary = max(boundary, min(n + 1 - keep, step))
             live -= sum(sizes[boundary:new_boundary])
             boundary = new_boundary
-    if boundary == 0:
+    stale = [i for i, size in zip(idx[:boundary], sizes) if size]
+    if not stale:
         return messages
     out = list(messages)
-    for i in idx[:boundary]:
+    for i in stale:
         m = out[i]
         out[i] = {
             **m,
@@ -615,6 +640,7 @@ async def agent_loop(
         }
 
     iteration_cap = max_iterations or settings.MAX_AGENT_ITERATIONS
+    context = await asyncio.to_thread(context_window, provider, model)  # may fetch
     # Set once a reply hits MAX_OUTPUT_TOKENS: the next call runs without tools
     # or reasoning so the model has to answer. A second cut-off ends the turn.
     forcing_answer = False
@@ -635,7 +661,7 @@ async def agent_loop(
                     "using what you already have."
                 ),
             })
-        sent = clear_old_tool_results(messages)
+        sent = clear_old_tool_results(messages, context)
         # A cleared result is no longer "above": its stub invites the model to
         # call the tool again, so stop treating that call as a duplicate.
         cleared = {
@@ -681,6 +707,7 @@ async def agent_loop(
         content_buf = ""
         reasoning_buf = ""
         reasoning_details: list[dict[str, Any]] = []
+        reasoning_content = ""  # thinking that came in the field of that name
         tool_calls: list[dict[str, Any]] = []
         finish_reason = None
         call_tokens = 0
@@ -710,10 +737,9 @@ async def agent_loop(
                 # - reasoning_content: DeepSeek-style servers.
                 # - reasoning: flat string per chunk (some gateways).
                 # - reasoning_details: structured array fallback.
-                reasoning_piece = (
-                    getattr(delta, "reasoning_content", None)
-                    or getattr(delta, "reasoning", None)
-                )
+                reasoning_piece = getattr(delta, "reasoning_content", None)
+                reasoning_content += reasoning_piece or ""
+                reasoning_piece = reasoning_piece or getattr(delta, "reasoning", None)
                 details = getattr(delta, "reasoning_details", None) or []
                 _merge_reasoning_details(reasoning_details, details)
                 if not reasoning_piece:
@@ -793,8 +819,10 @@ async def agent_loop(
             continue
 
         # Persist the assistant message (content and/or tool calls). Reasoning is
-        # stored for the UI; its structured blocks are also kept on the
-        # in-memory assistant message so the next iteration replays them.
+        # stored for the UI; it is also kept on the in-memory assistant message,
+        # in the form the server sent it, so the next iteration replays it.
+        # Without it the model starts every step over, forgetting what it had
+        # worked out.
         tag = f"{provider}/{model}"
         if tool_calls:
             assistant_msg: dict[str, Any] = {
@@ -804,6 +832,8 @@ async def agent_loop(
             }
             if reasoning_details:
                 assistant_msg["reasoning_details"] = reasoning_details
+            elif reasoning_content:
+                assistant_msg["reasoning_content"] = reasoning_content
             messages.append(assistant_msg)
             if persist:
                 persist(
