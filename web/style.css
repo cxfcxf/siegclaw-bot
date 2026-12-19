@@ -325,14 +325,15 @@ button { font-family: var(--font-body); }
    ========================================================================= */
 #main { flex: 1; display: flex; flex-direction: column; min-width: 0; position: relative; }
 
-/* Scroll-jump: floats above the composer. Points up (→ first message) when you
+/* Scroll-jump: anchored to the composer's top edge, so it rises as the composer
+   grows or wraps and can never cover the send button. Points up (→ first message) when you
    are at the bottom; flips to point down (→ newest message) once you scroll up. */
 #scroll-jump {
   /* Center the button in the gutter — midway between the 824px message column's
      right edge and the window edge. (gutter = (100% - 824)/2; its middle from the
      right = (100% - 824)/4; minus half the 38px button to center it.) Falls back
      to 20px from the edge on narrow windows with little/no gutter. */
-  position: absolute; right: max(20px, calc((100% - 824px) / 4 - 19px)); bottom: 96px; z-index: 15;
+  position: absolute; right: max(20px, calc((100% - 824px) / 4 - 19px)); bottom: 100%; z-index: 15;
   width: 38px; height: 38px; display: grid; place-items: center;
   border-radius: 50%; cursor: pointer;
   background: var(--glass); backdrop-filter: blur(8px);
@@ -341,6 +342,8 @@ button { font-family: var(--font-body); }
   transition: opacity 0.15s, transform 0.15s, color 0.12s, background 0.12s, border-color 0.12s;
 }
 #scroll-jump.show { opacity: 1; pointer-events: auto; transform: none; }
+/* While a message is being typed, jumping to the top is only in the way. */
+#scroll-jump.drafting:not(.down) { opacity: 0; pointer-events: none; }
 #scroll-jump:hover { color: var(--brass); background: var(--surface-3); border-color: var(--brass-deep); }
 #scroll-jump svg { transition: transform 0.2s ease; }
 #scroll-jump.down svg { transform: rotate(180deg); }
@@ -657,7 +660,7 @@ select:focus { outline: none; border-color: var(--patina-dim); }
 /* ===========================================================================
    Composer
    ========================================================================= */
-#composer { padding: 14px 22px 18px; }
+#composer { position: relative; padding: 14px 22px 18px; }
 #main.is-empty #composer { padding-top: 24px; }
 /* Two-row composer (Claude-style): textarea on top, a controls bar below with
    attach/think on the left and the model chip + send on the right. */
@@ -1130,6 +1133,11 @@ body { background: var(--ink); }
 .page h2 { font-size: 28px; letter-spacing: -0.8px; }
 .page .hint { line-height: 1.7; }
 #sidebar-backdrop { display: none; }
+/* Fingers need bigger targets than a mouse pointer does. */
+@media (any-pointer: coarse) {
+  #attach, #mic, #send, #think-toggle, #scroll-jump { width: 44px; height: 44px; }
+  .effort { height: 44px; }
+}
 @media (max-width: 1050px) {
   .composer-bar { flex-wrap: wrap; }
   .composer-bar .bar-right { max-width: 100%; }

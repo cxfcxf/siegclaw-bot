@@ -1866,6 +1866,7 @@ function updateSendVisibility() {
   const show = state.streaming || $("#input").value.trim() ||
     state.attachments.length;
   $("#send").hidden = !show;
+  $("#scroll-jump").classList.toggle("drafting", !!$("#input").value.trim());
 }
 
 async function send(providedText, providedImages, providedDocs) {
