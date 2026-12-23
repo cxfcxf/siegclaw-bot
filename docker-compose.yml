@@ -14,25 +14,17 @@ x-noproxy: &noproxy
 services:
   siegclaw-bot:
     build: .
-    # Host 8800 -> container 8080.
-    ports:
-      - "8800:8080"
     extra_hosts:
       - "host.docker.internal:host-gateway"
-    # No env_file: configuration lives in data/settings.db and is edited in the
-    # web UI (sidebar -> Settings). Only paths and the proxy opt-out are passed
-    # through the environment; everything else is stored.
+    # Configuration lives in data/settings.db; edit it with `app.configure` (see
+    # the README). Only the proxy opt-out is passed through the environment.
     environment:
       <<: *noproxy
     # Only mount runtime data; app code comes from the image. Rebuild to change code.
-    # wiki/ is the LLM-Wiki — the assistant's entire durable knowledge (system
-    # prompt, memory, lessons) as markdown pages. A directory mount, so edits
-    # from either side (host editor or the model itself) apply immediately.
-    # wiki-public/ is the separate Discord-channel wiki: channel mentions read
-    # and write only that one, and never see wiki/ (see app/wiki.py).
+    # wiki-public/ is the bot's wiki: its system prompt and everything it has
+    # learned, as markdown pages. A directory mount, so edits from either side
+    # (host editor or the model itself) apply immediately.
     volumes:
-      - ./wiki:/app/wiki
       - ./wiki-public:/app/wiki-public
       - ./data:/app/data
-      - ./workspace:/app/workspace
     restart: unless-stopped

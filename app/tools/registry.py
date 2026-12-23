@@ -1,4 +1,4 @@
-"""Uniform tool abstraction shared by builtin, web, wiki, and MCP tools."""
+"""Uniform tool abstraction shared by the web, wiki, and Discord tools."""
 from __future__ import annotations
 
 import asyncio
@@ -44,8 +44,7 @@ class Tool:
     parameters: dict[str, Any]  # JSON schema for the arguments object
     handler: Callable[..., Any]  # sync or async; receives **kwargs
     # For tools that change something: refuse a call with arguments we don't
-    # understand instead of running it without them (a dropped `cwd` or
-    # `append` would make it do something else).
+    # understand instead of running it without them.
     strict: bool = False
 
     def schema(self) -> dict[str, Any]:
@@ -64,7 +63,7 @@ class Tool:
         if inspect.iscoroutinefunction(self.handler):
             result = await self.handler(**args)
         else:
-            # Offload blocking handlers (bash, file IO, httpx) off the event loop.
+            # Offload blocking handlers (file IO, httpx) off the event loop.
             result = await asyncio.to_thread(self.handler, **args)
         result = result if isinstance(result, str) else str(result)
         return f"{result}\n\n[{' '.join(notes)}]" if notes else result
@@ -74,8 +73,6 @@ class Tool:
         round. Returns the arguments to call with and notes for the model about
         anything ignored; raises ToolArgumentError when the call can't be saved."""
         params = inspect.signature(self.handler).parameters.values()
-        if any(p.kind is p.VAR_KEYWORD for p in params):
-            return args, []  # MCP: the server validates its own arguments
         # Some models can't emit an empty arguments object and invent one
         # ({"time": ""}). A tool that takes nothing has nothing to get wrong.
         if not params:
@@ -110,11 +107,7 @@ class Tool:
                 if key in required or self.strict:
                     raise ToolArgumentError(f"{problem}. {accepts}") from None
                 notes.append(f"Used the default for {key}: {problem}.")
-        # Strict tools may take an empty string (edit_file deleting text).
-        missing = [
-            k for k in required
-            if k not in clean or (not self.strict and clean[k] == "")
-        ]
+        missing = [k for k in required if clean.get(k, "") == ""]
         if missing:
             raise ToolArgumentError(f"missing required argument(s) {', '.join(missing)}. {accepts}")
         return clean, notes

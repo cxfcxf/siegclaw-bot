@@ -18,22 +18,12 @@ briefly (ERROR_COOLDOWN) so a dead provider doesn't stall every query; a 401
 Queries are sanitized (quotes/backslashes/backticks removed) because those make
 Brave do strict exact-match and return nothing.
 
-`usage()` reports quota per key for the status page: Tavily slots are
-live-queried against Tavily's free usage endpoint (exact used/limit); Brave
-exposes no such endpoint, so Brave slots show our own count of successful calls
-this calendar month, persisted to DATA_DIR/search_usage.json so restarts don't
-zero it, against BRAVE_MONTHLY_LIMIT. The local count only sees traffic through
-this bot; `set_count` seeds it with the dashboard's real number. All counts
-(including seeds) zero at calendar-month rollover.
-
-Keys, order, the Brave limit and the cache TTL are settings, read live on every
-call, so a key pasted into the UI works on the next search.
+Keys, order and the cache TTL are settings; see `app.settings`.
 """
 from __future__ import annotations
 
 import json
 import logging
-import os
 import re
 import threading
 import time
@@ -42,7 +32,7 @@ import urllib.parse
 import urllib.request
 from hashlib import sha1
 
-from .config import DATA_DIR, settings
+from .config import settings
 
 log = logging.getLogger("siegclaw.search")
 
@@ -71,8 +61,6 @@ CACHE_BYPASS = frozenset(
     " score scores standings price prices stock stocks weather forecast temperature"
     " breaking news headlines trending update updates".split()
 )
-
-STATE_FILE = str(DATA_DIR / "search_usage.json")
 
 # Connect directly to the provider APIs, never through an injected proxy.
 _opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
@@ -250,60 +238,10 @@ _cooldowns = {}
 _fails = {}
 _state_lock = threading.Lock()
 
-# Per-slot count of successful upstream calls this calendar month — the only
-# quota signal we can get for Brave (no usage API; billed against credit).
-# Persisted to STATE_FILE (atomic tmp+rename) so a restart doesn't zero it;
-# a new month does. Calendar-month reset is an approximation of the provider's
-# billing cycle. Guarded by _state_lock like the cooldown state.
-_counts = {}
-_counts_month = time.strftime("%Y-%m")
-
-
-def _load_counts():
-    global _counts, _counts_month
-    try:
-        with open(STATE_FILE) as f:
-            d = json.load(f)
-        if d.get("month") == _counts_month and isinstance(d.get("counts"), dict):
-            _counts = d["counts"]
-    except FileNotFoundError:
-        pass
-    except Exception as e:
-        log.warning("search: usage file unreadable (%s); counts start at 0", e)
-
-
-def _roll_month_locked():
-    """Zero all counts when the calendar month changes (fresh allowance —
-    manual corrections via set_count are discarded too). Caller holds
-    _state_lock."""
-    global _counts, _counts_month
-    month = time.strftime("%Y-%m")
-    if month != _counts_month:
-        _counts = {}
-        _counts_month = month
-
-
-def _save_counts_locked():
-    try:
-        tmp = STATE_FILE + ".tmp"
-        with open(tmp, "w") as f:
-            json.dump({"month": _counts_month, "counts": _counts}, f)
-        os.replace(tmp, STATE_FILE)
-    except Exception as e:
-        log.warning("search: usage file write failed: %s", e)
-
-
-def _bump_count(sid):
-    """Record one successful upstream call. Caller holds _state_lock."""
-    _roll_month_locked()
-    _counts[sid] = _counts.get(sid, 0) + 1
-    _save_counts_locked()
-
 # Query cache: key "<sanitized query>|<page>" -> (expiry_ts, results, provider).
 # Guarded by a lock because tool calls run on multiple threads.
 _cache = {}
 _cache_lock = threading.Lock()
-_cache_stats = {"hits": 0, "misses": 0, "bypass": 0}
 
 
 def sanitize(q):
@@ -379,7 +317,6 @@ def _run_failover(fns, q, count, page):
             continue
         with _state_lock:
             _fails.pop(sid, None)  # success: reset escalation
-            _bump_count(sid)
         used = provider
         if results or not FALLBACK_ON_EMPTY:
             return results, used
@@ -399,14 +336,9 @@ def do_search(query, page):
         with _cache_lock:
             hit = _cache.get(key)
             if hit and hit[0] > now:
-                _cache_stats["hits"] += 1
                 return hit[1], hit[2], True
             if hit:
                 _cache.pop(key, None)  # expired
-            _cache_stats["misses"] += 1
-    elif ttl > 0:
-        with _cache_lock:
-            _cache_stats["bypass"] += 1
 
     results, used = _search_providers(q, page)
 
@@ -426,23 +358,6 @@ def _cache_put(key, results, used, ttl):
         _cache[key] = (now + ttl, results, used)
 
 
-def _tavily_quota(key):
-    """Live used/limit from Tavily's free usage endpoint (doesn't burn a
-    credit). Returns None if unreachable — usage() should never fail because
-    an upstream is down."""
-    req = urllib.request.Request(
-        "https://api.tavily.com/usage",
-        headers={"Authorization": "Bearer " + key},
-    )
-    try:
-        with _opener.open(req, timeout=5) as r:
-            acct = (json.load(r).get("account") or {})
-        return {"used": acct.get("plan_usage"), "limit": acct.get("plan_limit"),
-                "source": "tavily-api"}
-    except Exception:
-        return None
-
-
 def do_image_search(query, count):
     """Image search over the same failover chain. Returns (results, provider,
     cached). Image results are stable, so they're always cached (no freshness
@@ -455,67 +370,10 @@ def do_image_search(query, count):
         with _cache_lock:
             hit = _cache.get(key)
             if hit and hit[0] > now:
-                _cache_stats["hits"] += 1
                 return hit[1], hit[2], True
             if hit:
                 _cache.pop(key, None)
-            _cache_stats["misses"] += 1
     results, used = _run_failover(IMAGE_FNS, q, count, 1)
     if ttl > 0 and results:
         _cache_put(key, results, used, ttl)
     return results, used, False
-
-
-def usage() -> dict:
-    """Per-key quota, cooldown state and cache stats, for the status page."""
-    now = time.time()
-    slots = []
-    for provider, key in build_slots():
-        sid = slot_id(provider, key)
-        with _state_lock:
-            _roll_month_locked()
-            cd_until = _cooldowns.get(sid, 0)
-            fails = _fails.get(sid, 0)
-            calls = _counts.get(sid, 0)
-        if provider == "tavily":
-            quota = _tavily_quota(key)
-        else:  # brave: no usage API -> our own count vs the configured cap
-            quota = {"used": calls, "limit": settings.BRAVE_MONTHLY_LIMIT or None,
-                     "source": "local-count"}
-        slots.append({
-            "provider": provider, "slot": sid,
-            "cooling_down": cd_until > now,
-            "cooldown_until": cd_until if cd_until > now else None,
-            "consecutive_fails": fails,
-            "calls_this_month": calls,
-            "quota": quota,
-        })
-    with _cache_lock:
-        cache = {**_cache_stats, "size": len(_cache), "ttl": settings.SEARCH_CACHE_TTL}
-    total = cache["hits"] + cache["misses"]
-    cache["hit_rate"] = round(cache["hits"] / total, 3) if total else None
-    return {"order": _order(), "slots": slots, "cache": cache}
-
-
-def set_count(count: int, provider: str | None = None, slot: str | None = None) -> dict:
-    """Seed one slot's monthly call count with the real number from the
-    provider's dashboard (the local count only starts when the key is added).
-    `slot` disambiguates when a provider has several keys. Raises ValueError
-    unless exactly one slot matches."""
-    if count < 0:
-        raise ValueError("count must be >= 0")
-    all_slots = [(slot_id(p, k), p) for p, k in build_slots()]
-    matched = [s for s, p in all_slots if s == slot or (slot is None and p == provider)]
-    if len(matched) != 1:
-        raise ValueError("need exactly one matching slot; slots: "
-                         + (", ".join(s for s, _p in all_slots) or "none configured"))
-    sid = matched[0]
-    with _state_lock:
-        _roll_month_locked()
-        _counts[sid] = count
-        _save_counts_locked()
-    log.info("search: counter set: %s = %d", sid, count)
-    return {"slot": sid, "calls_this_month": count}
-
-
-_load_counts()

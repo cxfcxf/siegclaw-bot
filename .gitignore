@@ -3,10 +3,9 @@ __pycache__/
 *.pyc
 data/
 workspace/
-# The LLM-Wiki is personal runtime data — only the stock system prompt ships.
-wiki/*
-!wiki/home.md
-# Same for the Discord-channel wiki: the channel writes its own pages at runtime.
+# Private pages left over from when this repo was also the owner's assistant.
+wiki/
+# The bot writes its own wiki pages at runtime — only the stock system prompt ships.
 wiki-public/*
 !wiki-public/home.md
 .venv/

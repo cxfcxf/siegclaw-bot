@@ -1,19 +1,13 @@
-"""Configuration and provider auto-detection.
+"""Paths, the model endpoint and its catalog.
 
 Paths come from the process environment because the settings store lives inside
-one of them — a path cannot be read from the database that a path locates. They
-are the only configuration that does; everything else is a live setting,
-declared in `app.settings`, stored in SQLite and edited from the web UI. Read
-those through the re-exported ``settings`` object (``settings.HARNESS_TZ``) —
-never copy one into a module constant, or it will stop tracking changes.
-
-There is no .env file and no dotenv loader: on first run the store imports
-whatever the environment holds, and after that the database is the only source.
+one of them. Everything else is a setting, declared in `app.settings`, stored in
+SQLite and edited with `python -m app.configure`; read it through the
+re-exported ``settings`` object (``settings.HARNESS_TZ``).
 
 Models come from a single OpenAI-compatible endpoint (LLM_BASE_URL, with an
 optional LLM_API_KEY): OpenRouter by default, but any server speaking the same
-API works — a local llama.cpp included. It is offered in the web UI whenever a
-base URL is set.
+API works — a local llama.cpp included.
 """
 from __future__ import annotations
 
@@ -21,7 +15,7 @@ import os
 import threading
 import time
 from collections.abc import Callable
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -40,24 +34,15 @@ def _path(env: str, default: str) -> Path:
     return (BASE_DIR / os.getenv(env, default)).resolve()
 
 
-WORKSPACE_DIR = _path("WORKSPACE_DIR", "./workspace")
 DATA_DIR = _path("DATA_DIR", "./data")
-WIKI_DIR = _path("WIKI_DIR", "./wiki")
-# The Discord-channel wiki: a SEPARATE corpus with its own home page, index and
-# pages. Channel users can reach only this one; the owner's private wiki above
-# is never read, searched or indexed on a channel turn. See app/wiki.py.
-WIKI_PUBLIC_DIR = _path("WIKI_PUBLIC_DIR", "./wiki-public")
-MCP_CONFIG_PATH = _path("MCP_CONFIG_PATH", "./mcp.json")
+# The server's shared wiki. The directory keeps its old name: installations have
+# a separate `wiki/` folder of the owner's private pages beside it, which must
+# never be mounted here.
+WIKI_DIR = _path("WIKI_PUBLIC_DIR", "./wiki-public")
 
-UPLOADS_DIR = DATA_DIR / "uploads"
-
-WORKSPACE_DIR.mkdir(parents=True, exist_ok=True)
 DATA_DIR.mkdir(parents=True, exist_ok=True)
 WIKI_DIR.mkdir(parents=True, exist_ok=True)
-WIKI_PUBLIC_DIR.mkdir(parents=True, exist_ok=True)
-UPLOADS_DIR.mkdir(parents=True, exist_ok=True)
 
-# Settings live beside the conversation database, in the data directory above.
 settings_store.init(DATA_DIR / "settings.db")
 
 # Discord's hard per-message limit — a protocol fact, not a preference.
@@ -80,15 +65,8 @@ class ProviderSpec:
     def api_key(self) -> str | None:
         return settings.LLM_API_KEY or None
 
-    def name(self) -> str:
-        """Display name: "OpenRouter" for OpenRouter, else the endpoint's host
-        (e.g. "localhost:8080" for a local llama.cpp)."""
-        if is_openrouter(self.base_url()):
-            return "OpenRouter"
-        return urlparse(self.base_url()).netloc or self.base_url()
 
-
-# The one endpoint. Its id is what conversations store as their provider.
+# The one endpoint.
 PROVIDER_ID = "llm"
 PROVIDER = ProviderSpec(PROVIDER_ID)
 
@@ -99,19 +77,15 @@ def get_provider(provider_id: str) -> ProviderSpec | None:
 
 def is_openrouter(base_url: str) -> bool:
     """Whether the endpoint is OpenRouter, whose request extensions (unified
-    reasoning, cache_control, sticky sessions, host routing) apply only there."""
+    reasoning, cache_control, host routing) apply only there."""
     host = urlparse(base_url).hostname or ""
     return host == "openrouter.ai" or host.endswith(".openrouter.ai")
 
 
 def probe_models(base_url: str, api_key: str | None, timeout: float = 4.0) -> list[dict] | None:
-    """Return [{id, context, efforts, default_effort, loaded}] if the
-    OpenAI-compatible /models endpoint responds, else None. `context` is the
-    model's max context window when reported; for the rest see `_efforts_of`
-    and `_loaded`.
-
-    Uncached, so the settings UI can use it to validate a base URL + key before
-    they are saved."""
+    """Return [{id, context, efforts}] if the OpenAI-compatible /models endpoint
+    responds, else None. `context` is the model's max context window when
+    reported; for `efforts` see `_efforts_of`."""
     if not base_url:
         return None
     headers = {"Authorization": f"Bearer {api_key}"} if api_key else {}
@@ -120,7 +94,7 @@ def probe_models(base_url: str, api_key: str | None, timeout: float = 4.0) -> li
         resp.raise_for_status()
         data = resp.json().get("data", [])
         models = [
-            {"id": m["id"], "context": _context_of(m), **_efforts_of(m), "loaded": _loaded(m)}
+            {"id": m["id"], "context": _context_of(m), "efforts": _efforts_of(m)}
             for m in data
             if "id" in m
         ]
@@ -163,50 +137,21 @@ def _fill_served_context(
             m["context"] = ctx
 
 
-@dataclass
-class AvailableProvider:
-    id: str
-    name: str
-    base_url: str
-    models: list[str] = field(default_factory=list)
-    model_context: dict[str, int] = field(default_factory=dict)
-    effort_levels: list[str] = field(default_factory=list)  # when a model doesn't say
-    # {model: {"levels": [...], "default": level | None}} for models that do say.
-    model_efforts: dict[str, dict] = field(default_factory=dict)
-    loaded: list[str] = field(default_factory=list)  # models a local server has in memory
-
-
-# Reasoning-effort levels offered when thinking is on, for a model whose /models
-# entry doesn't list its own. OpenRouter normalizes effort across models; other
-# servers get OpenAI's standard low/medium/high.
-OPENROUTER_EFFORT_LEVELS = ["low", "medium", "high", "xhigh", "max"]
-STANDARD_EFFORT_LEVELS = ["low", "medium", "high"]
-
 # Weakest first. "none" is thinking switched off.
 EFFORT_ORDER = ["none", "minimal", "low", "medium", "high", "xhigh", "max"]
 
 
-def _efforts_of(m: dict) -> dict:
+def _efforts_of(m: dict) -> list[str] | None:
     """The effort levels a /models entry says it takes, weakest first. OpenRouter
-    and Basalt both use `reasoning: {supported_efforts, default_effort}`.
-    `efforts` is None when the entry doesn't say, [] for a model that can't reason."""
+    and Basalt both use `reasoning: {supported_efforts}`. None when the entry
+    doesn't say, [] for a model that can't reason."""
     if "reasoning" not in m:
-        return {"efforts": None, "default_effort": None}
+        return None
     r = m["reasoning"]
     if not isinstance(r, dict):
-        return {"efforts": [], "default_effort": None}
+        return []
     levels = r.get("supported_efforts")
-    return {
-        "efforts": [e for e in EFFORT_ORDER if e in levels] if isinstance(levels, list) else None,
-        "default_effort": r.get("default_effort"),
-    }
-
-
-def _loaded(m: dict) -> bool:
-    """Whether a local server reports the model as loaded (status.value, as
-    llama.cpp's router and Basalt do). False when it doesn't say."""
-    status = m.get("status")
-    return isinstance(status, dict) and status.get("value") == "loaded"
+    return [e for e in EFFORT_ORDER if e in levels] if isinstance(levels, list) else None
 
 
 def _states_served_context(m: dict) -> bool:
@@ -238,7 +183,7 @@ _models_cache: dict[str, tuple[float, list[dict]]] = {}
 
 # Stale-while-revalidate: once a cache entry exists, an expired one is served
 # immediately while a daemon thread refreshes it in the background, so a slow or
-# down upstream never blocks /api/providers after the first warm load. Refreshes
+# down upstream never blocks a reply after the first warm load. Refreshes
 # are deduped by key so overlapping requests don't spawn duplicate probes.
 _refresh_inflight: set[str] = set()
 _refresh_lock = threading.Lock()
@@ -258,24 +203,6 @@ def _refresh_async(key: str, work: Callable[[], object]) -> None:
                 _refresh_inflight.discard(key)
 
     threading.Thread(target=run, daemon=True).start()
-
-
-def _on_settings_changed(changed: set[str]) -> None:
-    """Drop cached model catalogs when the credentials or base URL behind them
-    change — otherwise a newly entered key would keep serving the catalog the
-    old one fetched (or no catalog at all), for up to a day."""
-    if any(k.endswith(("_API_KEY", "_BASE_URL")) for k in changed):
-        _models_cache.clear()
-
-
-settings_store.on_change(_on_settings_changed)
-
-
-def provider_serving(provider_id: str) -> bool:
-    """Whether the endpoint is configured; completion failures trigger fallback.
-    The key is optional — a local server usually takes none."""
-    spec = get_provider(provider_id)
-    return spec is not None and bool(spec.base_url())
 
 
 def _do_fetch_models(provider_id: str, base_url: str, api_key: str | None) -> list[dict] | None:
@@ -311,40 +238,6 @@ def _cached_models(provider_id: str, base_url: str, api_key: str | None) -> list
     return fetched if fetched is not None else []
 
 
-def model_matches_filter(model_id: str) -> bool:
-    """MODEL_FILTER is comma-separated, case-insensitive substrings; a model is
-    listed when any one matches. Blank lists every model."""
-    terms = [t.strip().lower() for t in settings.MODEL_FILTER.split(",") if t.strip()]
-    return not terms or any(t in model_id.lower() for t in terms)
-
-
-def detect_providers(refresh: bool = False) -> list[AvailableProvider]:
-    """The configured endpoint and its cached model catalog, narrowed by
-    MODEL_FILTER — a one-element list, or empty when no base URL is set.
-    `refresh` asks the endpoint again first (the old list stays if it's down)."""
-    base_url = PROVIDER.base_url()
-    if not base_url:
-        return []
-    if refresh:
-        _do_fetch_models(PROVIDER_ID, base_url, PROVIDER.api_key())
-    effort = OPENROUTER_EFFORT_LEVELS if is_openrouter(base_url) else STANDARD_EFFORT_LEVELS
-    models = [
-        m for m in _cached_models(PROVIDER_ID, base_url, PROVIDER.api_key())
-        if model_matches_filter(m["id"])
-    ]
-    ids = [m["id"] for m in models]
-    ctx = {m["id"]: m["context"] for m in models if m["context"]}
-    efforts = {
-        # "none" is the thinking toggle, not a level to pick.
-        m["id"]: {"levels": [e for e in m["efforts"] if e != "none"], "default": m["default_effort"]}
-        for m in models if m["efforts"] is not None
-    }
-    loaded = [m["id"] for m in models if m["loaded"]]
-    return [AvailableProvider(
-        PROVIDER_ID, PROVIDER.name(), base_url, ids, ctx, effort, efforts, loaded,
-    )]
-
-
 def supported_efforts(model: str) -> list[str] | None:
     """The levels `model` takes ("none" included), or None when unknown. Reads
     the cached catalog only, so it never waits on the endpoint."""
@@ -366,8 +259,7 @@ def fit_effort(model: str, effort: str | None) -> str | None:
 
 
 def context_window(provider_id: str, model: str) -> int | None:
-    """The max context of `model` from the endpoint's full (unfiltered) catalog,
-    so a default model that MODEL_FILTER hides from the picker still resolves.
+    """The max context of `model` from the endpoint's catalog.
 
     A miss (the catalog fetch failed or timed out — e.g. the server was busy or
     still loading — or the cached entry predates the model) re-probes once, so
@@ -384,34 +276,16 @@ def context_window(provider_id: str, model: str) -> int | None:
     )
 
 
-def resolve_default_model(
-    providers: dict[str, AvailableProvider] | None = None,
-) -> tuple[str, str, str | None] | None:
-    """The model a NEW conversation starts on, for every surface: DEFAULT_MODEL
-    at DEFAULT_EFFORT, where a blank model means "whatever the endpoint lists
-    first". Returns (provider_id, model, effort), or None when the endpoint is
-    unconfigured or nothing usable is listed.
-
-    Pass an already-detected provider map to avoid a second detection pass (the
-    /api/providers endpoint detects once and shares it).
-    """
-    if providers is None:
-        providers = {p.id: p for p in detect_providers()}
-    p = providers.get(PROVIDER_ID)
-    if p is None:
+def resolve_default_model() -> tuple[str, str, str | None] | None:
+    """The model every reply runs on: DEFAULT_MODEL at DEFAULT_EFFORT, where a
+    blank model means "whatever the endpoint lists first". Returns (provider_id,
+    model, effort), or None when the endpoint is unconfigured or lists nothing."""
+    base_url = PROVIDER.base_url()
+    if not base_url:
         return None
-    model = settings.DEFAULT_MODEL or (p.models[0] if p.models else None)
+    # Also warms the catalog that fit_effort reads.
+    models = _cached_models(PROVIDER_ID, base_url, PROVIDER.api_key())
+    model = settings.DEFAULT_MODEL or (models[0]["id"] if models else None)
     if not model:
         return None
     return PROVIDER_ID, model, fit_effort(model, _blank_to_none(settings.DEFAULT_EFFORT))
-
-
-
-def effort_for(provider: str, model: str) -> str | None:
-    """The reasoning effort to use for an already-chosen (provider, model):
-    DEFAULT_EFFORT for the default model, otherwise None (let the model decide)."""
-    if provider != PROVIDER_ID:
-        return None
-    if not settings.DEFAULT_MODEL or model == settings.DEFAULT_MODEL:
-        return fit_effort(model, _blank_to_none(settings.DEFAULT_EFFORT))
-    return None

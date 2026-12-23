@@ -14,14 +14,10 @@ services:
   siegclaw-bot:
     image: ghcr.io/cxfcxf/siegclaw-bot:latest
     container_name: siegclaw-bot
-    ports:
-      - "8800:8080"
     extra_hosts:
       - "host.docker.internal:host-gateway"
-    # All state is in these four folders; the image holds only code.
+    # All state is in these two folders; the image holds only code.
     volumes:
-      - ./wiki:/app/wiki
       - ./wiki-public:/app/wiki-public
       - ./data:/app/data
-      - ./workspace:/app/workspace
     restart: unless-stopped

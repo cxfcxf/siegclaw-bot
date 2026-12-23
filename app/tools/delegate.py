@@ -12,7 +12,6 @@ from __future__ import annotations
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from .. import storage
 from ..config import resolve_default_model, settings
 from ..providers import client_for
 from .clock import clock_tools
@@ -50,9 +49,7 @@ def delegate_tools() -> list[Tool]:
             max_iterations=settings.SUBAGENT_MAX_ITERATIONS,
         ):
             et = event["type"]
-            if et == "usage":
-                storage.add_token_usage(event["prompt_tokens"], event["completion_tokens"])
-            elif et == "error":
+            if et == "error":
                 return f"Error: the helper failed: {event['message']}"
             elif et == "done":
                 return event["text"].strip() or "(the helper returned no answer)"

@@ -1,7 +1,7 @@
 """Harness clock tool: exact current time on demand.
 
-The system prompt only carries the conversation's start DATE (day precision,
-frozen once) so the prompt cache stays valid across turns. When the model needs
+The system prompt only carries today's DATE, so the prompt cache stays valid
+between mentions. When the model needs
 the precise time of day — to the second — it calls `current_time`, which reads
 the clock live. A tool call happens AFTER the cached prefix, so requesting the
 time never invalidates the cache.
@@ -31,10 +31,9 @@ def clock_tools() -> list[Tool]:
         Tool(
             "current_time",
             "Get the exact current date and time, to the second, right now. The "
-            "system prompt only carries this conversation's start date (day "
-            "precision, frozen for caching), so call this whenever you need the "
-            "precise time of day, the elapsed time since the conversation started, "
-            "or to settle a time-sensitive question. Takes no arguments.",
+            "system prompt only carries the date, so call this whenever you need the "
+            "precise time of day or to settle a time-sensitive question. Takes no "
+            "arguments.",
             {"type": "object", "properties": {}},
             current_time,
         )

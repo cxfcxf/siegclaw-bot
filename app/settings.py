@@ -1,27 +1,13 @@
-"""Live, DB-backed settings.
+"""Settings, stored in SQLite.
 
-Every tunable is declared once in ``SPECS`` — name, type, default, category and
-whether it holds a secret — and a value resolves in two layers:
+Every tunable is declared once in ``SPECS`` and resolves in two layers:
 
-    stored (SQLite)  >  spec default
+    stored (settings.db)  >  spec default
 
-The database is the only source of configuration: there is no `.env` file and
-no dotenv loader. Settings are edited in the web UI and apply from the next
-read. Clearing a stored value re-exposes the built-in default underneath it,
-which is the escape hatch when a value set through the UI turns out to be
-wrong.
-
-On first run against a database that has never been migrated, values are
-imported once from the process environment (see ``_migrate_from_env``), so an
-installation upgrading from the old `.env` keeps its keys and tuning without
-anyone retyping them. After that the environment is ignored entirely — the
-paths in `config` are the sole exception, since the database that would hold
-them lives inside one of those paths.
-
-Reads are served from an in-memory cache refreshed on write, so a per-turn
-lookup costs a dict access rather than a query. Writes go through ``set_many``,
-which coerces and validates against the spec before touching the DB — an
-invalid value is rejected rather than stored and read back as a crash later.
+Edit them with ``python -m app.configure`` and restart the bot. On the first run
+against an empty database, values are imported once from the process environment
+(see ``_migrate_from_env``), so a new installation can be seeded that way; after
+that the environment is ignored.
 
 This module imports nothing from the rest of the app (``init`` is handed a DB
 path by `config`), so it sits below everything else in the import graph.
@@ -32,197 +18,95 @@ import json
 import logging
 import os
 import sqlite3
-import threading
-from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Any
 
 log = logging.getLogger("siegclaw.settings")
 
-# Value written into a secret field to mean "leave the stored secret alone".
-# The API never sends a secret back to the browser, so an unchanged form field
-# round-trips this sentinel instead of the real key.
-SECRET_UNCHANGED = "__unchanged__"
-
 
 @dataclass(frozen=True)
 class Spec:
     key: str                      # canonical name, matches the env var
-    type: str                     # "str" | "int" | "float" | "bool"
+    type: str                     # "str" | "int" | "float"
     default: Any
-    category: str                 # groups the settings UI
-    label: str
-    help: str = ""
-    secret: bool = False          # write-only: never returned to a client
-    restart: bool = False         # stored live, but only picked up on restart
-    choices: tuple[str, ...] = ()
+    help: str
+    secret: bool = False          # never printed
     minimum: float | None = None
     maximum: float | None = None
     allow_blank: bool = True      # a blank string is a meaningful value
 
 
-def _s(key, default, category, label, help="", **kw) -> Spec:
-    return Spec(key, "str", default, category, label, help, **kw)
-
-
-def _i(key, default, category, label, help="", **kw) -> Spec:
-    return Spec(key, "int", default, category, label, help, **kw)
-
-
-def _f(key, default, category, label, help="", **kw) -> Spec:
-    return Spec(key, "float", default, category, label, help, **kw)
-
-
-def _b(key, default, category, label, help="", **kw) -> Spec:
-    return Spec(key, "bool", default, category, label, help, **kw)
-
-
-# --- The registry ----------------------------------------------------------
-# Paths (DATA_DIR, WIKI_DIR, …) are deliberately absent: the settings DB lives
-# inside DATA_DIR, so a path cannot be resolved from the store that a path
-# locates. Those stay environment-only. DISCORD_BOT_TOKEN is likewise env-only —
-# the client is constructed once at startup from it.
+# Paths (DATA_DIR, WIKI_PUBLIC_DIR) are deliberately absent: the settings DB
+# lives inside DATA_DIR, so a path cannot be resolved from the store that a path
+# locates. Those stay environment-only.
 SPECS: tuple[Spec, ...] = (
-    # --- Endpoint (any OpenAI-compatible API) -----------------------------
-    _s("LLM_API_KEY", "", "providers", "API key",
-       "Key for the endpoint below. Leave blank for a local server that takes"
-       " none.", secret=True),
-    _s("LLM_BASE_URL", "https://openrouter.ai/api/v1", "providers", "Base URL",
-       "Any OpenAI-compatible API: OpenRouter, OpenAI, or a local server such as"
-       " llama.cpp (http://host:port/v1)."),
-    _s("OPENROUTER_PROVIDERS", "", "providers", "OpenRouter hosts",
-       "Only used when the base URL is OpenRouter. Comma-separated upstream"
-       " hosts to force, in order (e.g. google-vertex/global); requests never"
-       " leave this list. Blank lets OpenRouter route."),
+    # --- Discord -----------------------------------------------------------
+    Spec("DISCORD_BOT_TOKEN", "str", "", "Discord bot token. Required.", secret=True),
+    Spec("CONTEXT_MESSAGE_COUNT", "int", 50,
+         "Recent channel messages given to the model.", minimum=1, maximum=500),
+    Spec("CONTEXT_TIME_WINDOW_HOURS", "int", 24,
+         "In a busy channel, reach back this many hours instead.", minimum=1, maximum=720),
+    Spec("CONTEXT_ACTIVITY_THRESHOLD", "int", 30,
+         "Messages inside that window that make a channel busy.", minimum=1, maximum=500),
+    Spec("CONTEXT_MAX_MESSAGES", "int", 150,
+         "Hard cap on messages, busy or not.", minimum=1, maximum=1000),
+    Spec("CONTEXT_MAX_CHARS", "int", 16000,
+         "Hard cap on the transcript's characters.", minimum=500, maximum=500_000),
 
-    # --- Default model -----------------------------------------------------
-    _s("DEFAULT_MODEL", "anthropic/claude-haiku-5.5", "models", "Default model",
-       "Every new conversation — web, DM, channel — starts here. Blank selects"
-       " whatever the endpoint lists first."),
-    _s("DEFAULT_EFFORT", "high", "models", "Default reasoning effort",
-       "The levels come from the endpoint when it lists them for the model. One"
-       " the model doesn't have is sent as the nearest it does. Blank lets the"
-       " model decide."),
-    _s("MODEL_FILTER", "", "models", "Model filter",
-       "Comma-separated text to match model ids against (e.g. anthropic/,"
-       " openai/gpt-6, deepseek/); only matching models are listed in the"
-       " pickers. Blank lists everything the endpoint offers."),
-    _i("SEND_RETRIES", 3, "models", "Retries on a failed call",
-       "Network errors, timeouts, rate limits and server errors are retried on"
-       " the same model this many times before the error is shown. Errors like"
-       " a bad key or unknown model are shown at once.", minimum=0, maximum=20),
-    _f("SEND_RETRY_DELAY", 1.0, "models", "Retry delay (s)",
-       "Wait before the first retry; each later retry waits that much longer.",
-       minimum=0, maximum=30),
-    _f("PROVIDER_MODELS_CACHE_TTL", 86400.0, "models", "Model catalog cache (s)",
-       "How long a provider's /models list is reused before a background"
-       " refresh. Saving provider settings clears the cache regardless.",
-       minimum=0),
+    # --- Model endpoint (any OpenAI-compatible API) --------------------------
+    Spec("LLM_BASE_URL", "str", "https://openrouter.ai/api/v1",
+         "Any OpenAI-compatible API: OpenRouter, OpenAI, or a local server such as"
+         " llama.cpp (http://host:port/v1)."),
+    Spec("LLM_API_KEY", "str", "",
+         "Key for that endpoint. Blank for a local server that takes none.", secret=True),
+    Spec("OPENROUTER_PROVIDERS", "str", "",
+         "OpenRouter only: comma-separated upstream hosts to force, in order"
+         " (e.g. google-vertex/global). Blank lets OpenRouter route."),
+    Spec("DEFAULT_MODEL", "str", "anthropic/claude-haiku-5.5",
+         "The model every reply runs on. Blank takes the endpoint's first."),
+    Spec("DEFAULT_EFFORT", "str", "high",
+         "Reasoning effort. One the model lacks is sent as the nearest it has;"
+         " blank lets the model decide."),
+    Spec("SEND_RETRIES", "int", 3,
+         "Retries after a network error, timeout, rate limit or server error.",
+         minimum=0, maximum=20),
+    Spec("SEND_RETRY_DELAY", "float", 1.0,
+         "Seconds before the first retry; each later one waits that much longer.",
+         minimum=0, maximum=30),
+    Spec("PROVIDER_MODELS_CACHE_TTL", "float", 86400.0,
+         "Seconds the endpoint's /models list is reused.", minimum=0),
 
     # --- Agent limits ------------------------------------------------------
-    _i("MAX_AGENT_ITERATIONS", 25, "agent", "Max agent iterations",
-       "Tool-call rounds allowed in a single turn before it is cut off.",
-       minimum=1, maximum=200),
-    _i("MAX_OUTPUT_TOKENS", 32_000, "agent", "Max output tokens per reply",
-       "Tokens one model call may generate, reasoning included. A reply that"
-       " hits it is usually stuck repeating itself: it is dropped and the model"
-       " is asked once more to answer directly, with reasoning off. 0 = no cap.",
-       minimum=0, maximum=1_000_000),
-    _i("CONTEXT_CLEAR_TRIGGER", 400_000, "agent", "Clear old tool results after (chars)",
-       "Once the tool results still in a conversation exceed this many"
-       " characters, older ones are replaced by a short stub before the next"
-       " model call (the stored chat keeps them). A model with a small context"
-       " clears sooner, at about a quarter of it. 0 never clears.",
-       minimum=0),
-    _i("CONTEXT_KEEP_TOOL_RESULTS", 4, "agent", "Tool results kept when clearing",
-       "The newest results that always stay in full. Short results and those of"
-       " the latest step stay too.", minimum=0, maximum=100),
-    _i("SYSTEM_PROMPT_REFRESH_IDLE", 300, "agent", "Refresh system prompt after idle (s)",
-       "A conversation keeps the system prompt (wiki home + index) it started"
-       " with, so wiki edits made along the way don't invalidate the prompt"
-       " cache. Once it has been idle this long the cache has expired anyway,"
-       " and the next turn picks up the current wiki. 0 rebuilds every turn.",
-       minimum=0),
-    _i("SUBAGENT_MAX_ITERATIONS", 12, "agent", "Sub-agent iterations",
-       "Tool-call rounds one `delegate` task may use. The helper runs on the"
-       " default model and effort.", minimum=1, maximum=100),
-    _i("BASH_TIMEOUT", 120, "agent", "Shell tool timeout (s)", minimum=1, maximum=3600),
-    _i("CRON_KEEP_RUNS", 30, "agent", "Cron runs kept per job",
-       "Older cron-run conversations are pruned so a frequent job cannot grow"
-       " the database forever.", minimum=1, maximum=1000),
+    Spec("MAX_AGENT_ITERATIONS", "int", 25,
+         "Tool-call rounds allowed per reply.", minimum=1, maximum=200),
+    Spec("SUBAGENT_MAX_ITERATIONS", "int", 12,
+         "Tool-call rounds one `delegate` task may use.", minimum=1, maximum=100),
+    Spec("MAX_OUTPUT_TOKENS", "int", 32_000,
+         "Tokens one model call may generate, reasoning included. A reply that"
+         " hits it is dropped and asked for once more with reasoning off. 0 = no cap.",
+         minimum=0, maximum=1_000_000),
+    Spec("CONTEXT_CLEAR_TRIGGER", "int", 400_000,
+         "Clear older tool results once those in context exceed this many"
+         " characters (sooner on a model with a small context). 0 never clears.",
+         minimum=0),
+    Spec("CONTEXT_KEEP_TOOL_RESULTS", "int", 4,
+         "The newest tool results that always stay when clearing.", minimum=0, maximum=100),
+    Spec("HARNESS_TZ", "str", "America/Los_Angeles",
+         "IANA timezone for dates in prompts and transcripts.", allow_blank=False),
 
-    # --- Locale ------------------------------------------------------------
-    _s("HARNESS_TZ", "America/Los_Angeles", "locale", "Timezone",
-       "IANA name, injected into the system prompt so the model knows 'now'.",
-       allow_blank=False),
-
-    # --- Research stack ----------------------------------------------------
-    _s("FIRECRAWL_API_URL", "", "research", "Firecrawl URL",
-       "Scrape, map and crawl backend: https://api.firecrawl.dev for"
-       " Firecrawl's cloud, or a self-hosted instance."),
-    _s("FIRECRAWL_API_KEY", "", "research", "Firecrawl API keys",
-       "Needed for Firecrawl's cloud: one key, or several separated by commas."
-       " Each key is used until its credits run out, then the next, and an"
-       " empty key is picked up again once its month renews. Leave blank for a"
-       " self-hosted instance.",
-       secret=True),
-    _s("BRAVE_API_KEYS", "", "research", "Brave Search API keys",
-       "One key, or several separated by commas. web_search and image_search"
-       " pool every Brave and Tavily key, moving to the next when one runs out.",
-       secret=True),
-    _s("TAVILY_API_KEYS", "", "research", "Tavily API keys",
-       "One key, or several separated by commas.", secret=True),
-    _s("SEARCH_PROVIDER_ORDER", "brave,tavily", "research", "Search provider order",
-       "Which provider's keys are tried first; the rest are the fallback."),
-    _i("BRAVE_MONTHLY_LIMIT", 0, "research", "Brave monthly allowance",
-       "Brave has no usage API, so the status page compares the bot's own call"
-       " count against this. 0 shows the count alone.", minimum=0),
-    _i("SEARCH_CACHE_TTL", 900, "research", "Search cache (s)",
-       "A repeated identical query within this window is answered from memory."
-       " Time-sensitive queries (today, latest, price, the current year, …)"
-       " always go live. 0 disables the cache.", minimum=0),
-
-    # --- Discord -----------------------------------------------------------
-    _s("DISCORD_BOT_TOKEN", "", "discord", "Bot token",
-       "Blank runs the web UI only. The Discord client is built once at"
-       " startup, so a change here needs a restart.", secret=True, restart=True),
-    _b("DISCORD_ENABLE_SHELL", False, "discord", "Enable shell tools in Discord",
-       "Discord is multi-user and the builtin shell/file tools run in this"
-       " container, so they are withheld unless this is on."),
-    _s("DISCORD_OWNER_ID", "", "discord", "Owner user id",
-       "Blank resolves the application owner from Discord at runtime."),
-    _b("DISCORD_STREAM_DMS", False, "discord", "Stream DM replies",
-       "Edits the message in place about once a second instead of sending one"
-       " complete reply at the end of the turn."),
-
-    # --- Discord context window -------------------------------------------
-    _i("CONTEXT_MESSAGE_COUNT", 50, "discord", "Channel history messages",
-       minimum=1, maximum=500),
-    _i("CONTEXT_TIME_WINDOW_HOURS", 24, "discord", "Channel history window (h)",
-       minimum=1, maximum=720),
-    _i("CONTEXT_ACTIVITY_THRESHOLD", 30, "discord", "Busy-channel threshold",
-       minimum=1, maximum=500),
-    _i("CONTEXT_MAX_MESSAGES", 150, "discord", "Channel history hard cap",
-       minimum=1, maximum=1000),
-    _i("CONTEXT_MAX_CHARS", 16000, "discord", "Channel history char cap",
-       minimum=500, maximum=500_000),
-
-    # --- Voice, documents, research ---------------------------------------
-    _s("STT_MODEL", "base", "media", "Speech-to-text model",
-       "faster-whisper size for the mic button and Discord voice messages.",
-       choices=("tiny", "base", "small", "medium")),
-    _s("TTS_VOICE", "en-US-AvaMultilingualNeural", "media", "Read-aloud voice"),
-    _s("TTS_VOICE_ZH", "zh-CN-XiaoxiaoNeural", "media", "Read-aloud voice (Chinese)",
-       "Picked automatically by the reply's language."),
-    _i("TTS_MAX_CHARS", 4000, "media", "Read-aloud length cap",
-       "Nobody listens to a 20-minute reply, and long inputs make edge-tts slow.",
-       minimum=100, maximum=100_000),
-    _i("DOC_MAX_CHARS", 400_000, "media", "Document text cap",
-       "Per-document cap on extracted text injected into the prompt. ~400K"
-       " chars is roughly 100-150K tokens.", minimum=1000, maximum=5_000_000),
-    _i("RESEARCH_MAX_ITERATIONS", 60, "media", "Deep-research iterations",
-       "Tool-loop budget for one research run — roomier than a chat turn by"
-       " design.", minimum=1, maximum=500),
+    # --- Web tools -----------------------------------------------------------
+    Spec("BRAVE_API_KEYS", "str", "", "Brave Search keys, comma-separated.", secret=True),
+    Spec("TAVILY_API_KEYS", "str", "", "Tavily keys, comma-separated.", secret=True),
+    Spec("SEARCH_PROVIDER_ORDER", "str", "brave,tavily",
+         "Which provider's keys are tried first; the rest are the fallback."),
+    Spec("SEARCH_CACHE_TTL", "int", 900,
+         "Seconds an identical search is answered from memory. Time-sensitive"
+         " queries always go live. 0 disables the cache.", minimum=0),
+    Spec("FIRECRAWL_API_URL", "str", "",
+         "Scrape, map and crawl backend: https://api.firecrawl.dev or a self-hosted instance."),
+    Spec("FIRECRAWL_API_KEY", "str", "",
+         "Firecrawl keys, comma-separated, each used until its credits run out."
+         " Blank for a self-hosted instance.", secret=True),
 )
 
 BY_KEY: dict[str, Spec] = {s.key: s for s in SPECS}
@@ -263,16 +147,12 @@ def coerce(spec: Spec, raw: Any) -> Any:
     text = "" if raw is None else str(raw).strip()
     if not text and not spec.allow_blank:
         raise SettingsError(f"{spec.key}: cannot be blank")
-    if spec.choices and text and text not in spec.choices:
-        raise SettingsError(f"{spec.key}: must be one of {', '.join(spec.choices)}")
     return text
 
 
 # --- Store -----------------------------------------------------------------
 _db_path: str | None = None
-_cache: dict[str, Any] | None = None
-_lock = threading.RLock()
-_listeners: list[Callable[[set[str]], None]] = []
+_values: dict[str, Any] = {}
 
 
 # Marker row recording that the one-time environment import has run. It lives in
@@ -282,21 +162,19 @@ _MIGRATED_KEY = "__env_imported__"
 
 
 def init(db_path) -> None:
-    """Point the store at its SQLite file, import any legacy environment
-    configuration once, and warm the cache. Called by `config` as soon as the
-    data directory is known."""
+    """Point the store at its SQLite file, import the environment once, and load
+    the values. Called by `config` as soon as the data directory is known."""
     global _db_path
-    with _lock:
-        _db_path = str(db_path)
-        with _conn() as conn:
-            conn.execute(
-                "CREATE TABLE IF NOT EXISTS settings ("
-                " key TEXT PRIMARY KEY,"
-                " value TEXT NOT NULL,"   # JSON-encoded
-                " updated_at REAL)"
-            )
-            _migrate_from_env(conn)
-        _reload()
+    _db_path = str(db_path)
+    with _conn() as conn:
+        conn.execute(
+            "CREATE TABLE IF NOT EXISTS settings ("
+            " key TEXT PRIMARY KEY,"
+            " value TEXT NOT NULL,"   # JSON-encoded
+            " updated_at REAL)"
+        )
+        _migrate_from_env(conn)
+    _reload()
 
 
 def _migrate_from_env(conn: sqlite3.Connection) -> None:
@@ -358,7 +236,7 @@ def _stored() -> dict[str, Any]:
         with _conn() as conn:
             rows = conn.execute("SELECT key, value FROM settings").fetchall()
     except sqlite3.Error:
-        log.exception("settings: read failed; falling back to environment")
+        log.exception("settings: read failed; falling back to defaults")
         return {}
     out: dict[str, Any] = {}
     for key, value in rows:
@@ -384,142 +262,48 @@ def _resolve(spec: Spec, stored: dict[str, Any]) -> Any:
 
 
 def _reload() -> None:
-    global _cache
+    global _values
     stored = _stored()
-    _cache = {spec.key: _resolve(spec, stored) for spec in SPECS}
+    _values = {spec.key: _resolve(spec, stored) for spec in SPECS}
 
 
-def _values() -> dict[str, Any]:
-    with _lock:
-        if _cache is None:
-            _reload()
-        return _cache  # type: ignore[return-value]
+def _spec(key: str) -> Spec:
+    try:
+        return BY_KEY[key]
+    except KeyError:
+        raise SettingsError(f"unknown setting {key!r}") from None
 
 
-def get(key: str) -> Any:
-    """The live value of one setting."""
-    if key not in BY_KEY:
-        raise KeyError(key)
-    return _values()[key]
+def set_value(key: str, raw: str) -> None:
+    """Validate and store one setting."""
+    value = coerce(_spec(key), raw)
+    with _conn() as conn:
+        conn.execute(
+            "INSERT OR REPLACE INTO settings (key, value, updated_at)"
+            " VALUES (?, ?, strftime('%s','now'))",
+            (key, json.dumps(value)),
+        )
+    _reload()
 
 
-def _write(mutate: Callable[[sqlite3.Connection], None]) -> set[str]:
-    """Run a DB mutation, refresh the cache and announce what actually changed.
-    Holding the lock across the write and the reload keeps a concurrent reader
-    from seeing the old cache after the row is gone."""
-    with _lock:
-        before = dict(_values())
-        with _conn() as conn:
-            mutate(conn)
-        _reload()
-        changed = {k for k, v in _values().items() if before.get(k) != v}
-    if changed:
-        _notify(changed)
-    return changed
+def reset(key: str) -> None:
+    """Drop a stored value so the default shows through again."""
+    _spec(key)
+    with _conn() as conn:
+        conn.execute("DELETE FROM settings WHERE key = ?", (key,))
+    _reload()
 
 
-def set_many(updates: dict[str, Any]) -> set[str]:
-    """Validate and persist several settings at once, returning the keys that
-    actually changed. Nothing is written unless every value validates, so a
-    rejected field cannot leave the rest half-applied.
-
-    A secret whose value is SECRET_UNCHANGED is skipped, which is how the UI
-    submits a form it never received the real key for. Writing a blank string to
-    a secret deletes the override and re-exposes whatever `.env` holds.
-    """
-    cleaned: dict[str, Any] = {}
-    deletes: list[str] = []
-    for key, raw in updates.items():
-        spec = BY_KEY.get(key)
-        if spec is None:
-            raise SettingsError(f"unknown setting {key!r}")
-        if spec.secret:
-            if raw == SECRET_UNCHANGED:
-                continue
-            if not str(raw or "").strip():
-                deletes.append(key)
-                continue
-        cleaned[key] = coerce(spec, raw)
-
-    def mutate(conn: sqlite3.Connection) -> None:
-        for key, value in cleaned.items():
-            conn.execute(
-                "INSERT INTO settings (key, value, updated_at) VALUES (?, ?, strftime('%s','now'))"
-                " ON CONFLICT(key) DO UPDATE SET value=excluded.value, updated_at=excluded.updated_at",
-                (key, json.dumps(value)),
-            )
-        conn.executemany("DELETE FROM settings WHERE key = ?", [(k,) for k in deletes])
-
-    return _write(mutate)
+def is_stored(key: str) -> bool:
+    return key in _stored()
 
 
-def reset(keys: list[str] | None = None) -> set[str]:
-    """Drop stored overrides so the environment/default shows through again."""
-    def mutate(conn: sqlite3.Connection) -> None:
-        if keys is None:
-            conn.execute("DELETE FROM settings")
-        else:
-            conn.executemany("DELETE FROM settings WHERE key = ?", [(k,) for k in keys])
-
-    return _write(mutate)
-
-
-# --- Change notification ---------------------------------------------------
-def on_change(fn: Callable[[set[str]], None]) -> None:
-    """Register a callback run after settings change (e.g. to bust a cache)."""
-    _listeners.append(fn)
-
-
-def _notify(changed: set[str]) -> None:
-    for fn in list(_listeners):
-        try:
-            fn(changed)
-        except Exception:  # a bad listener must not fail the write
-            log.exception("settings: change listener failed")
-
-
-# --- Introspection for the API ---------------------------------------------
-def describe() -> list[dict[str, Any]]:
-    """The settings as the UI needs them: spec metadata plus the current value,
-    with secrets reduced to a set/unset flag. Never returns a secret's value —
-    that is the whole reason this is a separate shape from `_values()`."""
-    values = _values()
-    stored = _stored()
-    out: list[dict[str, Any]] = []
-    for spec in SPECS:
-        row: dict[str, Any] = {
-            "key": spec.key,
-            "type": spec.type,
-            "category": spec.category,
-            "label": spec.label,
-            "help": spec.help,
-            "secret": spec.secret,
-            "restart": spec.restart,
-            "overridden": spec.key in stored,
-            "choices": list(spec.choices),
-            "minimum": spec.minimum,
-            "maximum": spec.maximum,
-        }
-        if spec.secret:
-            row["is_set"] = bool(values[spec.key])
-            row["value"] = None
-        else:
-            row["value"] = values[spec.key]
-            row["default"] = spec.default
-        out.append(row)
-    return out
-
-
-class _Live:
-    """Attribute access to live values: ``settings.HARNESS_TZ``.
-
-    Deliberately an object rather than module constants — ``from config import
-    HARNESS_TZ`` would bind a value once at import and never see a change.
-    """
+class _Settings:
+    """Attribute access to the values: ``settings.HARNESS_TZ``."""
 
     def __getattr__(self, name: str) -> Any:
         try:
-            return get(name)
+            return _values[name]
         except KeyError:
             raise AttributeError(name) from None
 
@@ -527,4 +311,4 @@ class _Live:
         return sorted(BY_KEY)
 
 
-settings = _Live()
+settings = _Settings()

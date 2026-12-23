@@ -9,7 +9,6 @@ from functools import lru_cache
 
 from openai import AsyncOpenAI
 
-from . import settings as settings_store
 from .config import get_provider
 
 
@@ -29,12 +28,3 @@ def client_for(provider_id: str) -> AsyncOpenAI:
         # own would only multiply them.
         max_retries=0,
     )
-
-
-def _on_settings_changed(changed: set[str]) -> None:
-    """A new key or base URL takes effect on the next call, not the next restart."""
-    if {"LLM_API_KEY", "LLM_BASE_URL"} & changed:
-        client_for.cache_clear()
-
-
-settings_store.on_change(_on_settings_changed)

@@ -34,12 +34,9 @@ log = logging.getLogger("siegclaw.firecrawl")
 RATE_COOLDOWN = 60.0
 BAD_KEY_COOLDOWN = 3600.0
 NO_CREDIT_FALLBACK = 6 * 3600.0  # when the credit-usage lookup itself fails
-USAGE_TTL = 60.0
 
 _lock = threading.Lock()
 _until: dict[str, float] = {}       # key -> unix ts it is skipped until
-_why: dict[str, str] = {}           # key -> reason it is skipped
-_usage_cache: dict[str, tuple[float, dict | None]] = {}
 
 
 def keys() -> list[str]:
@@ -54,22 +51,16 @@ def headers(key: str | None) -> dict[str, str]:
     return {"Authorization": f"Bearer {key}"} if key else {}
 
 
-def credit_usage(key: str, fresh: bool = False) -> dict | None:
-    """{remainingCredits, planCredits, billingPeriodStart, billingPeriodEnd}, or
-    None if Firecrawl wouldn't say. Costs no credits; cached for USAGE_TTL."""
-    now = time.time()
-    hit = _usage_cache.get(key)
-    if hit and not fresh and now - hit[0] < USAGE_TTL:
-        return hit[1]
+def _credit_usage(key: str) -> dict | None:
+    """Firecrawl's record of the key's account (billingPeriodEnd among it), or
+    None if it wouldn't say. Costs no credits."""
     try:
         r = httpx.get(f"{settings.FIRECRAWL_API_URL}/v2/team/credit-usage",
                       headers=headers(key), timeout=10.0)
-        data = r.json().get("data") if r.status_code == 200 else None
+        return r.json().get("data") if r.status_code == 200 else None
     except Exception as exc:
         log.warning("credit-usage lookup for %s failed: %s", slot_id(key), exc)
-        data = None
-    _usage_cache[key] = (now, data)
-    return data
+        return None
 
 
 def _period_end(usage: dict | None) -> float | None:
@@ -82,7 +73,6 @@ def _period_end(usage: dict | None) -> float | None:
 def _sideline(key: str, seconds: float, why: str) -> None:
     with _lock:
         _until[key] = time.time() + seconds
-        _why[key] = why
     log.info("firecrawl key %s sidelined %.0fs: %s", slot_id(key), seconds, why)
 
 
@@ -107,7 +97,7 @@ def request(method: str, path: str, **kw) -> tuple[httpx.Response, str | None]:
             continue
         resp = httpx.request(method, url, headers=headers(key), **kw)
         if resp.status_code == 402:
-            end = _period_end(credit_usage(key, fresh=True))
+            end = _period_end(_credit_usage(key))
             wait = end - time.time() if end and end > time.time() else NO_CREDIT_FALLBACK
             _sideline(key, wait, "out of credits")
         elif resp.status_code == 429:
@@ -126,22 +116,3 @@ def request(method: str, path: str, **kw) -> tuple[httpx.Response, str | None]:
     raise RuntimeError("every Firecrawl key is out of credits or rate limited; "
                        + "; ".join(f"{slot_id(k)} until {time.strftime('%Y-%m-%d %H:%M', time.localtime(_until[k]))}"
                                    for k in pool if k in _until))
-
-
-def usage() -> list[dict]:
-    """Per-key credits for the status page, in the order keys are used."""
-    out = []
-    now = time.time()
-    for key in keys():
-        u = credit_usage(key)
-        with _lock:
-            until = _until.get(key, 0)
-            why = _why.get(key)
-        out.append({
-            "slot": slot_id(key),
-            "remaining": u.get("remainingCredits") if u else None,
-            "plan": u.get("planCredits") if u else None,
-            "resets": u.get("billingPeriodEnd") if u else None,
-            "sidelined": why if until > now else None,
-        })
-    return out
