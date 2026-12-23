@@ -1,10 +1,6 @@
 .env
 __pycache__/
 *.pyc
-data/
-workspace/
-# Private pages left over from when this repo was also the owner's assistant.
-wiki/
 # The bot writes its own wiki pages at runtime — only the stock system prompt ships.
 wiki-public/*
 !wiki-public/home.md

@@ -3,7 +3,5 @@ __pycache__/
 *.pyc
 .venv/
 venv/
-data/
-workspace/
 *.egg-info/
 .env
