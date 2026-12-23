@@ -54,7 +54,7 @@ improvising a different one.
 | Image build | `.github/workflows/publish-image.yml` | On every push to `main`, builds for `linux/amd64` and publishes `ghcr.io/cxfcxf/siegclaw-bot:latest` plus a tag per full commit sha. The package is public, so pulling needs no login |
 | Server definition | [`deploy/compose.yaml`](deploy/compose.yaml) | The compose file the server runs |
 | Server folder | `/volume1/docker/siegclaw-bot` (the NAS's SSD) | Holds a copy of that `compose.yaml` and the state below. No source code, no git |
-| State | `.env` and `wiki-public/` in the server folder | Settings with every key, and the bot's wiki. The image holds only code, so replacing it never touches state |
+| State | `.env` and `wiki/` in the server folder | Settings with every key, and the bot's wiki. The image holds only code, so replacing it never touches state |
 
 The root `docker-compose.yml` is for development only: it builds from the
 checkout. The server never uses it.
@@ -120,7 +120,7 @@ Put `latest` back once `main` is fixed.
   every message. Before starting the bot anywhere else with the live `.env`,
   stop the one on the server.
 - **Moving to a new server:** stop the old bot first, copy `.env` and
-  `wiki-public/`, drop in `deploy/compose.yaml`, `docker compose up -d`.
+  `wiki/`, drop in `deploy/compose.yaml`, `docker compose up -d`.
 
 ## Code map
 
@@ -135,7 +135,7 @@ app/
   search.py          web/image search over pooled Brave + Tavily keys
   firecrawl.py       Firecrawl requests over pooled keys
   tools/             registry, web (search, scrape, map, crawl), clock, delegate
-wiki-public/         the bot's wiki. Only home.md (the stock system prompt) is
+wiki/                the bot's wiki. Only home.md (the stock system prompt) is
                      committed; the bot writes the other pages at runtime
 .env.example         every setting, with its default
 ```
@@ -164,7 +164,7 @@ wiki-public/         the bot's wiki. Only home.md (the stock system prompt) is
   wiki tools. Search pools Brave and Tavily keys, moving to the next when one
   runs out; without any, `web_search` uses Firecrawl. The bot has no shell or
   file access.
-- **Wiki** (`wiki-public/`): markdown pages with a one-line summary.
+- **Wiki** (`wiki/`): markdown pages with a one-line summary.
   `home.md` is the system prompt; the other pages appear in it as an index, and
   the model reads, searches and rewrites them itself. It cannot write `home`,
   since anyone in a channel could ask it to. Edit any page with a text editor;

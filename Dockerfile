@@ -4,7 +4,7 @@ FROM python:3.12-slim
 ENV PYTHONUNBUFFERED=1
 
 # Run as a non-root user whose uid/gid match the host (default 1000) so files
-# written to the bind-mounted wiki-public/ are owned by you, not root.
+# written to the bind-mounted wiki/ are owned by you, not root.
 ARG UID=1000
 ARG GID=1000
 RUN groupadd -g ${GID} app && useradd -m -u ${UID} -g ${GID} app
@@ -17,7 +17,7 @@ RUN pip install --no-cache-dir \
 
 USER app
 
-# App code. The wiki (wiki-public/) is bind-mounted.
+# App code. The wiki (wiki/) is bind-mounted.
 COPY --chown=app:app app ./app
 
 # The commit this image was built from, logged at startup. Declared

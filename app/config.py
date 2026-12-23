@@ -47,7 +47,7 @@ DEFAULTS: dict[str, str | int | float] = {
     # Other
     "HARNESS_TZ": "America/Los_Angeles",
     # The bot's wiki. Relative paths start at the project folder.
-    "WIKI_PUBLIC_DIR": "./wiki-public",
+    "WIKI_DIR": "./wiki",
 }
 
 
@@ -63,7 +63,7 @@ def _read(name: str, default: str | int | float) -> str | int | float:
 
 settings = SimpleNamespace(**{name: _read(name, default) for name, default in DEFAULTS.items()})
 
-WIKI_DIR = (Path(__file__).resolve().parent.parent / settings.WIKI_PUBLIC_DIR).resolve()
+WIKI_DIR = (Path(__file__).resolve().parent.parent / settings.WIKI_DIR).resolve()
 
 
 def missing() -> list[str]:

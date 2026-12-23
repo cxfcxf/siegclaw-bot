@@ -20,5 +20,5 @@ services:
     env_file: .env
     # The bot's only state; the image holds only code.
     volumes:
-      - ./wiki-public:/app/wiki-public
+      - ./wiki:/app/wiki
     restart: unless-stopped

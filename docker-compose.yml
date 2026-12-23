@@ -20,9 +20,9 @@ services:
     environment:
       <<: *noproxy
     # App code comes from the image. Rebuild to change code.
-    # wiki-public/ is the bot's wiki: its system prompt and everything it has
+    # wiki/ is the bot's wiki: its system prompt and everything it has
     # learned, as markdown pages. A directory mount, so edits from either side
     # (host editor or the model itself) apply immediately.
     volumes:
-      - ./wiki-public:/app/wiki-public
+      - ./wiki:/app/wiki
     restart: unless-stopped
