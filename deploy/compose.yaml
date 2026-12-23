@@ -1,7 +1,8 @@
 # Runs the published image — no source checkout needed.
 #
-#   mkdir siegclaw-bot && cd siegclaw-bot      # any folder; data lives beside this file
+#   mkdir siegclaw-bot && cd siegclaw-bot      # any folder; .env and the wiki live beside this file
 #   curl -O https://raw.githubusercontent.com/cxfcxf/siegclaw-bot/main/deploy/compose.yaml
+#   curl -o .env https://raw.githubusercontent.com/cxfcxf/siegclaw-bot/main/.env.example   # fill it in
 #   docker compose up -d
 #
 # To update to the newest image:
@@ -16,8 +17,8 @@ services:
     container_name: siegclaw-bot
     extra_hosts:
       - "host.docker.internal:host-gateway"
-    # All state is in these two folders; the image holds only code.
+    env_file: .env
+    # The bot's only state; the image holds only code.
     volumes:
       - ./wiki-public:/app/wiki-public
-      - ./data:/app/data
     restart: unless-stopped

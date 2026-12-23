@@ -8,7 +8,7 @@ import signal
 import sys
 
 from . import wiki
-from .config import settings
+from .config import missing, settings
 from .discord_bot import create_client
 
 log = logging.getLogger("siegclaw")
@@ -29,8 +29,8 @@ def main() -> None:
         format="%(asctime)s [%(name)s] %(levelname)s: %(message)s", datefmt="%Y-%m-%d %H:%M:%S",
     )
     log.setLevel(logging.INFO)
-    if not settings.DISCORD_BOT_TOKEN:
-        sys.exit("No Discord token. Set one with: python -m app.configure set DISCORD_BOT_TOKEN")
+    if names := missing():
+        sys.exit(f"Not set: {', '.join(names)}. Put them in .env (see .env.example).")
     wiki.ensure_wiki()
     # Short commit sha the image was built from ("dev" for a local build).
     log.info("Starting version %s", os.getenv("GIT_SHA", "dev")[:7])

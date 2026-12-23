@@ -18,7 +18,7 @@ briefly (ERROR_COOLDOWN) so a dead provider doesn't stall every query; a 401
 Queries are sanitized (quotes/backslashes/backticks removed) because those make
 Brave do strict exact-match and return nothing.
 
-Keys, order and the cache TTL are settings; see `app.settings`.
+Keys, order and the cache TTL are settings; see `.env.example`.
 """
 from __future__ import annotations
 

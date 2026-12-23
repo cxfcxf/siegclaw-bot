@@ -10,57 +10,34 @@ and stores no conversations.
 ## Quick start
 
 ```bash
-docker compose build
-docker compose run --rm siegclaw-bot python -m app.configure set DISCORD_BOT_TOKEN
-docker compose run --rm siegclaw-bot python -m app.configure set LLM_API_KEY
-docker compose up -d
+cp .env.example .env      # then fill it in
+docker compose up --build -d
 ```
 
-`set KEY` with no value asks for it without echoing, so secrets stay out of your
-shell history. The bot needs the **Message Content** intent enabled in the
-Discord developer portal.
+The bot needs the **Message Content** intent enabled in the Discord developer
+portal.
 
 *OrbStack note: if a build fails on DNS, add `--build-arg HTTP_PROXY=""`.*
 
-Without Docker: `pip install -e .`, then `python -m app.configure …` and
-`python -m app.main`.
+Without Docker:
+
+```bash
+pip install -e .
+set -a; . ./.env; set +a
+python -m app.main
+```
 
 ## Settings
 
-Settings live in `data/settings.db`. Changes apply when the bot restarts.
+Everything is in `.env`, read once at startup.
+[`.env.example`](.env.example) lists every setting with its default. Three are
+required: `DISCORD_BOT_TOKEN`, `LLM_BASE_URL` and `DEFAULT_MODEL`.
 
-```bash
-python -m app.configure                  # list every setting, its value and what it does
-python -m app.configure set KEY VALUE
-python -m app.configure set KEY          # ask for the value (secrets)
-python -m app.configure reset KEY        # back to the default
-```
+`BRAVE_API_KEYS`, `TAVILY_API_KEYS` and `FIRECRAWL_API_KEY` each take several
+keys separated by commas, pooling several accounts into one allowance.
 
-In Docker, put `docker compose run --rm siegclaw-bot` in front, then
-`docker compose restart`.
-
-| Setting | What it does |
-| --- | --- |
-| `DISCORD_BOT_TOKEN` | Required |
-| `CONTEXT_MESSAGE_COUNT`, `CONTEXT_TIME_WINDOW_HOURS`, `CONTEXT_ACTIVITY_THRESHOLD`, `CONTEXT_MAX_MESSAGES`, `CONTEXT_MAX_CHARS` | How much channel history each reply sees |
-| `LLM_BASE_URL` / `LLM_API_KEY` | The OpenAI-compatible endpoint (default OpenRouter); a local server such as llama.cpp needs no key |
-| `OPENROUTER_PROVIDERS` | OpenRouter only: upstream hosts to force |
-| `DEFAULT_MODEL` / `DEFAULT_EFFORT` | The model and reasoning effort every reply uses |
-| `SEND_RETRIES` / `SEND_RETRY_DELAY` | Retries on transient errors |
-| `PROVIDER_MODELS_CACHE_TTL` | How long the endpoint's model list is reused |
-| `MAX_AGENT_ITERATIONS` / `SUBAGENT_MAX_ITERATIONS` | Tool rounds per reply, and per `delegate` task |
-| `MAX_OUTPUT_TOKENS` | Cap per model call |
-| `CONTEXT_CLEAR_TRIGGER` / `CONTEXT_KEEP_TOOL_RESULTS` | When old tool results are dropped from context |
-| `HARNESS_TZ` | Timezone for dates in prompts and transcripts |
-| `BRAVE_API_KEYS`, `TAVILY_API_KEYS`, `SEARCH_PROVIDER_ORDER`, `SEARCH_CACHE_TTL` | Web and image search |
-| `FIRECRAWL_API_URL` / `FIRECRAWL_API_KEY` | Page scraping, mapping and crawling |
-
-On the first start against an empty database, any of these found in the process
-environment are imported once; after that the environment is ignored. The two
-paths are the exception and are only ever read from it: `DATA_DIR` (default
-`./data`) and `WIKI_PUBLIC_DIR` (default `./wiki-public`).
-
-`data/settings.db` holds the only copy of the bot token and API keys. Back it up.
+`.env` holds the only copy of the bot token and API keys. It is gitignored; back
+it up.
 
 ## Deploying
 
@@ -76,8 +53,8 @@ improvising a different one.
 | Source | this repo, branch `main` | The only place code changes are made |
 | Image build | `.github/workflows/publish-image.yml` | On every push to `main`, builds for `linux/amd64` and publishes `ghcr.io/cxfcxf/siegclaw-bot:latest` plus a tag per full commit sha. The package is public, so pulling needs no login |
 | Server definition | [`deploy/compose.yaml`](deploy/compose.yaml) | The compose file the server runs |
-| Server folder | `/volume1/docker/siegclaw-bot` (the NAS's SSD) | Holds a copy of that `compose.yaml` and the state folders. No source code, no git |
-| State | `data/settings.db` and `wiki-public/` in the server folder | Settings with every key, and the bot's wiki. The image holds only code, so replacing it never touches state |
+| Server folder | `/volume1/docker/siegclaw-bot` (the NAS's SSD) | Holds a copy of that `compose.yaml` and the state below. No source code, no git |
+| State | `.env` and `wiki-public/` in the server folder | Settings with every key, and the bot's wiki. The image holds only code, so replacing it never touches state |
 
 The root `docker-compose.yml` is for development only: it builds from the
 checkout. The server never uses it.
@@ -136,39 +113,31 @@ Put `latest` back once `main` is fixed.
   `/volume1/docker` (media server, VPN). They are not part of this project:
   never stop, restart, update or prune them, and never run host-wide cleanup
   such as `docker system prune`.
-- Keep `data/` on the local SSD volume. SQLite's locking is unreliable on
-  network shares.
 
 ### Things that must stay true
 
 - **One live bot.** Two instances with the same Discord token both answer
-  every message. Before starting the bot anywhere else with the live
-  `data/`, stop the one on the server.
-- **Configuration is in `data/settings.db`.** There is no `.env` on the server
-  and none should be added.
-- **Moving to a new server:** stop the old bot first, copy the state folders,
-  drop in `deploy/compose.yaml`, `docker compose up -d`. SQLite files must be
-  copied while the bot is stopped.
+  every message. Before starting the bot anywhere else with the live `.env`,
+  stop the one on the server.
+- **Moving to a new server:** stop the old bot first, copy `.env` and
+  `wiki-public/`, drop in `deploy/compose.yaml`, `docker compose up -d`.
 
 ## Code map
 
 ```
 app/
   main.py            entry point: logging, startup checks, clean shutdown
-  configure.py       command line for the settings
   discord_bot.py     Discord client, mention handling, status line, replies
   discord_context.py channel-history window + image/YouTube helpers
-  agent.py           the agent loop, retries, error wording, system prompt
-  config.py          paths, the endpoint, its model catalog
-  providers.py       OpenAI-compatible (async) client factory
-  settings.py        the settings registry + SQLite store
+  agent.py           the model client, agent loop, retries, system prompt
+  config.py          the settings, read from the environment
   wiki.py            the wiki: pages, prompt index, read/search/write tools
   search.py          web/image search over pooled Brave + Tavily keys
   firecrawl.py       Firecrawl requests over pooled keys
   tools/             registry, web (search, scrape, map, crawl), clock, delegate
 wiki-public/         the bot's wiki. Only home.md (the stock system prompt) is
                      committed; the bot writes the other pages at runtime
-data/                settings.db (gitignored)
+.env.example         every setting, with its default
 ```
 
 ## How it works

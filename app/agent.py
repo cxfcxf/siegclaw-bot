@@ -11,28 +11,31 @@ import asyncio
 import json
 import logging
 import re
-from datetime import datetime
 from collections.abc import Awaitable, Callable
+from datetime import datetime
+from functools import lru_cache
 from typing import Any, AsyncGenerator, TypeVar
 from zoneinfo import ZoneInfo
 
 import openai
 
 from . import wiki
-from .config import (
-    context_window,
-    fit_effort,
-    get_provider,
-    is_openrouter,
-    settings,
-    supported_efforts,
-)
+from .config import settings
 from .tools.registry import Registry
-
 
 log = logging.getLogger("siegclaw.agent")
 
 T = TypeVar("T")
+
+
+@lru_cache(maxsize=1)
+def _client() -> openai.AsyncOpenAI:
+    return openai.AsyncOpenAI(
+        base_url=settings.LLM_BASE_URL,
+        # The SDK refuses an empty key; keyless servers ignore the placeholder.
+        api_key=settings.LLM_API_KEY or "none",
+        max_retries=0,  # with_retries does it
+    )
 
 
 def today_block() -> str:
@@ -119,75 +122,6 @@ async def with_retries(call: Callable[[], Awaitable[T]]) -> T:
             await asyncio.sleep(settings.SEND_RETRY_DELAY * attempt)
 
 
-def reasoning_extra_body(
-    provider: str,
-    think: bool,
-    effort: str | None = None,
-    *,
-    model: str = "",
-) -> dict[str, Any]:
-    """Per-request reasoning toggle + effort, plus caching hints. The mechanism
-    depends on what the endpoint is:
-    - OpenRouter: its unified {"reasoning": {...}} object. Claude only caches
-      when asked, so Anthropic models also get a top-level `cache_control`,
-      which OpenRouter advances to the end of the prompt on every call.
-      OPENROUTER_PROVIDERS restricts every request to the listed hosts.
-    - Anything else: OpenAI's standard `reasoning_effort`, sent when thinking is
-      on with an effort chosen, or as "none" to turn it off on a model that
-      lists that level; servers that lack it ignore it.
-    An effort the model doesn't list becomes the nearest one it does."""
-    spec = get_provider(provider)
-    if spec is None:
-        return {}
-    effort = fit_effort(model, effort)
-    if is_openrouter(spec.base_url()):
-        reasoning: dict[str, Any] = {"enabled": think}
-        if think and effort:
-            reasoning["effort"] = effort
-        body: dict[str, Any] = {"reasoning": reasoning}
-        if model.lstrip("~").startswith("anthropic/"):
-            body["cache_control"] = {"type": "ephemeral"}
-        hosts = [h.strip() for h in settings.OPENROUTER_PROVIDERS.split(",") if h.strip()]
-        if hosts:
-            body["provider"] = {"order": hosts, "allow_fallbacks": False}
-        return body
-    if not think and "none" in (supported_efforts(model) or []):
-        return {"reasoning_effort": "none"}
-    return {"reasoning_effort": effort} if think and effort else {}
-
-
-def no_think_extra_body(provider: str, model: str = "") -> dict[str, Any]:
-    """Request body that turns reasoning off, used to force a direct answer
-    after a reply hit the output cap. OpenRouter has its own switch; other
-    servers (vLLM, SGLang, llama.cpp serving Qwen-style models) take the chat
-    template's `enable_thinking` flag. A server that rejects the field gets the
-    call again without it (see agent_loop)."""
-    body = reasoning_extra_body(provider, False, model=model)
-    spec = get_provider(provider)
-    if spec is not None and not is_openrouter(spec.base_url()):
-        body["chat_template_kwargs"] = {"enable_thinking": False}
-    return body
-
-
-def _merge_reasoning_details(acc: list[dict[str, Any]], pieces: list[Any]) -> None:
-    """Fold streamed `reasoning_details` deltas into whole blocks. OpenRouter
-    streams each block in fragments sharing an `index`; text-like fields
-    concatenate and the rest (type, format, id) take the latest value. The
-    merged blocks are replayed on tool-call turns — Claude rejects a tool
-    result whose preceding thinking block (and its signature) went missing."""
-    for piece in pieces:
-        d = piece if isinstance(piece, dict) else piece.model_dump(exclude_none=True)
-        idx = d.get("index", len(acc))
-        while len(acc) <= idx:
-            acc.append({})
-        slot = acc[idx]
-        for k, v in d.items():
-            if k in ("text", "summary", "data", "signature") and isinstance(v, str):
-                slot[k] = slot.get(k, "") + v
-            elif v is not None:
-                slot[k] = v
-
-
 def _new_tool_call() -> dict[str, Any]:
     return {"id": "", "type": "function", "function": {"name": "", "arguments": ""}}
 
@@ -221,32 +155,19 @@ _DUPLICATE_CALL = (
 # next to nothing and costs a whole model call to get them back.
 SMALL_RESULT_CHARS = 2500
 
-# Limit used when the model's context size is unknown.
-_UNKNOWN_CONTEXT_TRIGGER = 100_000
-
-
-def clear_trigger(context: int | None) -> int:
-    """CONTEXT_CLEAR_TRIGGER, lowered for a model whose context is too small for
-    it: results may fill about a quarter of the window (at ~3 chars a token)."""
-    trigger = settings.CONTEXT_CLEAR_TRIGGER
-    return min(trigger, context * 3 // 4 if context else _UNKNOWN_CONTEXT_TRIGGER)
-
-
-def clear_old_tool_results(
-    messages: list[dict[str, Any]], context: int | None = None,
-) -> list[dict[str, Any]]:
+def clear_old_tool_results(messages: list[dict[str, Any]]) -> list[dict[str, Any]]:
     """The messages as sent to the model, with stale tool results replaced by a
     stub so a long tool-heavy turn doesn't drag every page it ever read
     into every later call.
 
     Walking the results oldest-first, whenever the still-uncleared ones exceed
-    `clear_trigger(context)` characters, all but the newest
+    CONTEXT_CLEAR_TRIGGER characters, all but the newest
     CONTEXT_KEEP_TOOL_RESULTS are cleared. Small results stay, and so does every
     result of the latest step, however many there are: the model hasn't seen
     those yet. The boundary depends only on the results seen so far, so
     appending messages never moves it backwards: it advances in occasional
     jumps, and the prompt cache survives everywhere except right after a jump."""
-    trigger = clear_trigger(context)
+    trigger = settings.CONTEXT_CLEAR_TRIGGER
     if trigger <= 0:
         return messages
     keep = settings.CONTEXT_KEEP_TOOL_RESULTS
@@ -324,13 +245,9 @@ async def _run_tool_calls(
 
 
 async def agent_loop(
-    client: Any,
-    provider: str,
-    model: str,
     messages: list[dict[str, Any]],
     registry: Registry,
     *,
-    extra_body: dict[str, Any] | None = None,
     max_iterations: int | None = None,
 ) -> AsyncGenerator[dict[str, Any], None]:
     """The model ⇄ tools loop: stream a completion, run the tool calls it asks
@@ -345,7 +262,6 @@ async def agent_loop(
     seen_calls: dict[tuple[str, str], str] = {}  # read-only call → id of its result
 
     iteration_cap = max_iterations or settings.MAX_AGENT_ITERATIONS
-    context = await asyncio.to_thread(context_window, provider, model)  # may fetch
     # Set once a reply hits MAX_OUTPUT_TOKENS: the next call runs without tools
     # or reasoning so the model has to answer. A second cut-off ends the turn.
     forcing_answer = False
@@ -366,7 +282,7 @@ async def agent_loop(
                     "using what you already have."
                 ),
             })
-        sent = clear_old_tool_results(messages, context)
+        sent = clear_old_tool_results(messages)
         # A cleared result is no longer "above": its stub invites the model to
         # call the tool again, so stop treating that call as a duplicate.
         cleared = {
@@ -374,31 +290,34 @@ async def agent_loop(
         }
         if cleared:
             seen_calls = {k: i for k, i in seen_calls.items() if i not in cleared}
-        call_body = no_think_extra_body(provider, model) if forcing_answer else extra_body
-        cap_kwargs = (
-            {"max_tokens": settings.MAX_OUTPUT_TOKENS} if settings.MAX_OUTPUT_TOKENS else {}
-        )
+        options: dict[str, Any] = {}
+        if settings.MAX_OUTPUT_TOKENS:
+            options["max_tokens"] = settings.MAX_OUTPUT_TOKENS
+        if forcing_answer:
+            # The chat template's thinking switch, as vLLM, SGLang and llama.cpp take it.
+            options["extra_body"] = {"chat_template_kwargs": {"enable_thinking": False}}
+        elif settings.DEFAULT_EFFORT:
+            options["reasoning_effort"] = settings.DEFAULT_EFFORT
 
-        async def _create(body=call_body):
-            return await client.chat.completions.create(
-                model=model,
+        async def _create():
+            return await _client().chat.completions.create(
+                model=settings.DEFAULT_MODEL,
                 messages=sent,
                 tools=None if (final_pass or forcing_answer) else (tool_schemas or None),
                 stream=True,
                 stream_options={"include_usage": True},  # for the log line below
-                extra_body=body,
-                **cap_kwargs,
+                **options,
             )
 
         try:
             try:
                 stream = await with_retries(_create)
             except openai.BadRequestError:
-                if not forcing_answer or "chat_template_kwargs" not in call_body:
+                if not forcing_answer:
                     raise
                 # The server doesn't take the thinking switch: ask without it.
-                plain = {k: v for k, v in call_body.items() if k != "chat_template_kwargs"}
-                stream = await with_retries(lambda: _create(plain))
+                del options["extra_body"]
+                stream = await with_retries(_create)
         except Exception as exc:
             log.error("Completion call failed: %s: %s", type(exc).__name__, exc)
             yield {"type": "error", "message": describe_error(exc)}
@@ -406,8 +325,6 @@ async def agent_loop(
 
         content_buf = ""
         reasoning_buf = ""
-        reasoning_details: list[dict[str, Any]] = []
-        reasoning_content = ""  # thinking that came in the field of that name
         tool_calls: list[dict[str, Any]] = []
         finish_reason = None
         prompt_tokens = call_tokens = 0
@@ -426,23 +343,7 @@ async def agent_loop(
                 if choice.finish_reason:
                     finish_reason = choice.finish_reason
 
-                # Reasoning text. Field name differs by provider/engine:
-                # - reasoning_content: DeepSeek-style servers.
-                # - reasoning: flat string per chunk (some gateways).
-                # - reasoning_details: structured array fallback.
-                reasoning_piece = getattr(delta, "reasoning_content", None)
-                reasoning_content += reasoning_piece or ""
-                reasoning_piece = reasoning_piece or getattr(delta, "reasoning", None)
-                details = getattr(delta, "reasoning_details", None) or []
-                _merge_reasoning_details(reasoning_details, details)
-                if not reasoning_piece:
-                    for rd in details:
-                        reasoning_piece = (reasoning_piece or "") + (
-                            getattr(rd, "text", None) or getattr(rd, "summary", None) or ""
-                        )
-                if reasoning_piece:
-                    reasoning_buf += reasoning_piece
-
+                reasoning_buf += getattr(delta, "reasoning_content", None) or ""
                 if getattr(delta, "content", None):
                     content_buf += delta.content
 
@@ -463,7 +364,7 @@ async def agent_loop(
             yield {"type": "error", "message": describe_error(exc)}
             return
 
-        log.info("%s: %d prompt + %d completion tokens", model, prompt_tokens, call_tokens)
+        log.info("%d prompt + %d completion tokens", prompt_tokens, call_tokens)
 
         if finish_reason == "length":
             # The reply hit the output cap (or the context filled). Cut-off text
@@ -493,19 +394,17 @@ async def agent_loop(
             })
             continue
 
-        # The model's reasoning stays on the tool-call message, in the form the
-        # server sent it, so the next iteration replays it. Without it the model
-        # starts every step over, forgetting what it had worked out.
+        # The model's reasoning stays on the tool-call message, so the next
+        # iteration replays it. Without it the model starts every step over,
+        # forgetting what it had worked out.
         if tool_calls:
             assistant_msg: dict[str, Any] = {
                 "role": "assistant",
                 "content": content_buf or None,
                 "tool_calls": tool_calls,
             }
-            if reasoning_details:
-                assistant_msg["reasoning_details"] = reasoning_details
-            elif reasoning_content:
-                assistant_msg["reasoning_content"] = reasoning_content
+            if reasoning_buf:
+                assistant_msg["reasoning_content"] = reasoning_buf
             messages.append(assistant_msg)
         if content_buf:
             final_answer = content_buf

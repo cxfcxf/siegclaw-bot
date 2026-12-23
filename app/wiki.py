@@ -75,7 +75,8 @@ def _parse(text: str) -> tuple[dict, str]:
 
 
 def ensure_wiki() -> None:
-    """Create the default home page on first run."""
+    """Create the wiki and its default home page on first run."""
+    WIKI_DIR.mkdir(parents=True, exist_ok=True)
     if not _page_path(HOME).exists():
         write_page(HOME, "Root page — identity, principles, standing instructions.", DEFAULT_HOME)
 

@@ -4,16 +4,14 @@
 clock tools, then returns the helper's short final answer. Everything it read
 on the way — search results, full scraped pages — stays in the helper's
 context and is discarded, so the calling conversation grows by a few
-paragraphs instead of every page. It runs on the default model and effort, and
-is read-only, so several delegations in one step run concurrently.
+paragraphs instead of every page. It is read-only, so several delegations in one step run concurrently.
 """
 from __future__ import annotations
 
 from datetime import datetime
 from zoneinfo import ZoneInfo
 
-from ..config import resolve_default_model, settings
-from ..providers import client_for
+from ..config import settings
 from .clock import clock_tools
 from .registry import Registry, Tool
 from .web import web_tools
@@ -28,12 +26,7 @@ Today is {today}."""
 def delegate_tools() -> list[Tool]:
     async def delegate(task: str) -> str:
         # Deferred: agent imports this module to build its registries.
-        from ..agent import agent_loop, reasoning_extra_body
-
-        default = resolve_default_model()
-        if default is None:
-            return "Error: no model is configured."
-        provider, model, effort = default
+        from ..agent import agent_loop
 
         registry = Registry()
         registry.extend(clock_tools())
@@ -44,9 +37,7 @@ def delegate_tools() -> list[Tool]:
             {"role": "user", "content": task},
         ]
         async for event in agent_loop(
-            client_for(provider), provider, model, messages, registry,
-            extra_body=reasoning_extra_body(provider, True, effort, model=model),
-            max_iterations=settings.SUBAGENT_MAX_ITERATIONS,
+            messages, registry, max_iterations=settings.SUBAGENT_MAX_ITERATIONS,
         ):
             et = event["type"]
             if et == "error":

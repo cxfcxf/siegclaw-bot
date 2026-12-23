@@ -15,14 +15,8 @@ import discord
 from discord import app_commands
 
 from . import wiki
-from .agent import (
-    TurnError,
-    agent_loop,
-    describe_error,
-    reasoning_extra_body,
-    system_prompt,
-)
-from .config import MAX_DISCORD_LENGTH, resolve_default_model
+from .agent import TurnError, agent_loop, describe_error, system_prompt
+from .config import MAX_DISCORD_LENGTH
 from .discord_context import (
     YOUTUBE_RE,
     build_user_content,
@@ -32,7 +26,6 @@ from .discord_context import (
     is_status_message,
     message_text,
 )
-from .providers import client_for
 from .tools.clock import clock_tools
 from .tools.delegate import delegate_tools
 from .tools.registry import Registry, Tool
@@ -197,14 +190,7 @@ def build_registry(channel: discord.abc.Messageable, bot_user_id: int) -> Regist
 async def run_turn(messages: list[dict], registry: Registry, status_fn) -> str:
     """Drive the agent loop to a final text answer. `status_fn(name, args)` is
     called as each tool starts, for the live status line."""
-    default = await asyncio.to_thread(resolve_default_model)  # may fetch the catalog
-    if default is None:
-        raise TurnError("no model is configured")
-    provider, model, effort = default
-    async for event in agent_loop(
-        client_for(provider), provider, model, messages, registry,
-        extra_body=reasoning_extra_body(provider, True, effort, model=model),
-    ):
+    async for event in agent_loop(messages, registry):
         et = event["type"]
         if et == "tool_call":
             try:

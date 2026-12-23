@@ -16,15 +16,13 @@ services:
     build: .
     extra_hosts:
       - "host.docker.internal:host-gateway"
-    # Configuration lives in data/settings.db; edit it with `app.configure` (see
-    # the README). Only the proxy opt-out is passed through the environment.
+    env_file: .env  # every setting; see .env.example
     environment:
       <<: *noproxy
-    # Only mount runtime data; app code comes from the image. Rebuild to change code.
+    # App code comes from the image. Rebuild to change code.
     # wiki-public/ is the bot's wiki: its system prompt and everything it has
     # learned, as markdown pages. A directory mount, so edits from either side
     # (host editor or the model itself) apply immediately.
     volumes:
       - ./wiki-public:/app/wiki-public
-      - ./data:/app/data
     restart: unless-stopped
