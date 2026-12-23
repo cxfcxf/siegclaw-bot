@@ -34,7 +34,8 @@ Everything is in `.env`, read once at startup.
 required: `DISCORD_BOT_TOKEN`, `LLM_BASE_URL` and `DEFAULT_MODEL`.
 
 `BRAVE_API_KEYS`, `TAVILY_API_KEYS` and `FIRECRAWL_API_KEY` each take several
-keys separated by commas, pooling several accounts into one allowance.
+keys separated by commas, pooling several accounts into one allowance. Firecrawl
+spends the account that renews soonest first.
 
 `.env` holds the only copy of the bot token and API keys. It is gitignored; back
 it up.

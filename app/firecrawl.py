@@ -1,13 +1,12 @@
 """Firecrawl requests over a pool of API keys.
 
-FIRECRAWL_API_KEY holds one key or several, comma-separated. Every request uses
-the first key that isn't sidelined, so one account's credits are spent down
-completely before the next is touched:
+FIRECRAWL_API_KEY holds one key or several, comma-separated. Unspent credits are
+lost when an account's billing period ends, so every request uses the key whose
+period ends soonest (read from Firecrawl's /v2/team/credit-usage), skipping the
+sidelined ones. Keys whose date is unknown come last, in the order listed.
 
-- 402 (out of credits): the key is sidelined until its billing period ends,
-  read from Firecrawl's /v2/team/credit-usage (free plans renew monthly), and
-  the request is retried on the next key. When that date passes the key is
-  first in line again.
+- 402 (out of credits): the key is sidelined until its billing period ends, and
+  the request is retried on the next key.
 - 429 (rate limit): sidelined for Retry-After (default 60 s), next key.
 - 401 (bad key): sidelined for an hour, next key.
 
@@ -34,9 +33,11 @@ log = logging.getLogger("siegclaw.firecrawl")
 RATE_COOLDOWN = 60.0
 BAD_KEY_COOLDOWN = 3600.0
 NO_CREDIT_FALLBACK = 6 * 3600.0  # when the credit-usage lookup itself fails
+LOOKUP_RETRY = 3600.0  # ask again this long after a lookup gave no usable date
 
 _lock = threading.Lock()
 _until: dict[str, float] = {}       # key -> unix ts it is skipped until
+_ends: dict[str, tuple[float, float | None]] = {}  # key -> (look up again at, period end)
 
 
 def keys() -> list[str]:
@@ -70,6 +71,28 @@ def _period_end(usage: dict | None) -> float | None:
         return None
 
 
+def _renewal(key: str) -> float | None:
+    """When the key's billing period ends, looked up once per period."""
+    now = time.time()
+    with _lock:
+        recheck, end = _ends.get(key, (0.0, None))
+    if now < recheck:
+        return end
+    end = _period_end(_credit_usage(key))
+    if end is not None and end <= now:
+        end = None
+    with _lock:
+        _ends[key] = (end or now + LOOKUP_RETRY, end)
+    return end
+
+
+def _by_renewal(pool: list[str]) -> list[str]:
+    """The pool in the order to spend it: soonest to renew first."""
+    if len(pool) < 2:
+        return pool
+    return sorted(pool, key=lambda k: _renewal(k) or float("inf"))
+
+
 def _sideline(key: str, seconds: float, why: str) -> None:
     with _lock:
         _until[key] = time.time() + seconds
@@ -92,14 +115,11 @@ def request(method: str, path: str, **kw) -> tuple[httpx.Response, str | None]:
     if not pool:
         return httpx.request(method, url, **kw), None
     last: httpx.Response | None = None
-    for key in pool:
-        if not _available(key):
-            continue
+    for key in _by_renewal([k for k in pool if _available(k)]):
         resp = httpx.request(method, url, headers=headers(key), **kw)
         if resp.status_code == 402:
-            end = _period_end(_credit_usage(key))
-            wait = end - time.time() if end and end > time.time() else NO_CREDIT_FALLBACK
-            _sideline(key, wait, "out of credits")
+            end = _renewal(key)
+            _sideline(key, end - time.time() if end else NO_CREDIT_FALLBACK, "out of credits")
         elif resp.status_code == 429:
             try:
                 wait = float(resp.headers.get("Retry-After"))
