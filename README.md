@@ -82,23 +82,6 @@ improvising a different one.
 The root `docker-compose.yml` is for development only: it builds from the
 checkout. The server never uses it.
 
-### Upgrading from the version with the web UI
-
-The web UI, DMs, scheduled jobs and private wiki were removed after commit
-`401a04d`. The first time the server moves past it:
-
-1. Copy the new `deploy/compose.yaml` over the server's, since the port and two
-   mounts are gone, then pull and `up -d` as below. Settings and keys carry over
-   from `data/settings.db`.
-2. **Keep the leftover state.** `data/conversations.db`, `data/uploads/` and
-   `wiki/` hold the old chat history and private wiki. The bot no longer reads
-   them, and nothing else has a copy.
-3. Scheduled jobs stop running; their definitions stay in
-   `data/conversations.db`.
-
-Never mount the old `wiki/` as `wiki-public/`: that would show the owner's
-private pages to the whole server.
-
 ### Shipping a code change
 
 1. Commit and push to `main`.
