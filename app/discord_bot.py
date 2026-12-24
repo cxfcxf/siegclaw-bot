@@ -8,6 +8,7 @@ are ignored.
 from __future__ import annotations
 
 import asyncio
+import io
 import json
 import logging
 
@@ -16,7 +17,6 @@ from discord import app_commands
 
 from . import wiki
 from .agent import TurnError, agent_loop, describe_error, system_prompt
-from .config import MAX_DISCORD_LENGTH
 from .discord_context import (
     YOUTUBE_RE,
     build_user_content,
@@ -26,6 +26,7 @@ from .discord_context import (
     is_status_message,
     message_text,
 )
+from .reply_files import chunk_message, split_reply
 from .tools.clock import clock_tools
 from .tools.delegate import delegate_tools
 from .tools.registry import Registry, Tool
@@ -64,6 +65,12 @@ When someone asks about things said in the channel ("what do you think of X's ra
 - When asked for your opinion, commit to an actual take. A "both sides have a point" essay is a non-answer.
 - Occasionally add a brief witty remark if it fits naturally — keep it short, never force it.
 - Use Discord markdown formatting when helpful.
+
+## Code and files
+- When asked for code, a page or a script, write it out in full in fenced code blocks in your reply, one block per file. Long blocks are automatically sent as file attachments, so never shorten code to fit and never tell people to copy it out of the chat.
+- Put the file name after the language on the opening fence, like ```html index.html. Prefer a single self-contained file when that works.
+- Outside the code, say in a few lines what it is and how to open or run it. You can't run or host code yourself.
+- `[attached: name]` in the transcript is a file on that message. Before changing or discussing one, including one you sent earlier, call `read_attachment`; then send the whole updated file.
 """
 
 
@@ -78,6 +85,7 @@ _TOOL_STATUS = {
     "read_wiki_page": lambda a: f"📖 reading wiki: {a.get('name', '')}",
     "write_wiki_page": lambda a: f"✍️ updating wiki: {a.get('name', '')}",
     "fetch_user_messages": lambda a: f"📜 fetching messages from *{a.get('user_name', '')}*",
+    "read_attachment": lambda a: f"📎 reading file: `{a.get('filename', '')}`",
     "fetch_channel_history": lambda a: "📜 reading older channel history",
 }
 
@@ -87,6 +95,7 @@ _TOOL_STATUS = {
 # --------------------------------------------------------------------------- #
 _TOOL_RESULT_MAX_CHARS = 8000
 _SURROUNDING_MESSAGES = 3
+_ATTACHMENT_MAX_BYTES = 200_000  # a full-length reply is about 120 KB
 
 
 def _truncate_front(text: str, max_chars: int = _TOOL_RESULT_MAX_CHARS) -> str:
@@ -142,6 +151,23 @@ def discord_history_tools(channel: discord.abc.Messageable, bot_user_id: int) ->
         header = f"Last {len(history)} channel messages, oldest first:\n"
         return _truncate_front(header + "\n".join(lines))
 
+    async def read_attachment(filename: str) -> str:
+        seen: list[str] = []
+        async for msg in channel.history(limit=300):  # newest first
+            for a in msg.attachments:
+                if a.filename.lower() != filename.strip().lower():
+                    seen.append(a.filename)
+                    continue
+                if a.size > _ATTACHMENT_MAX_BYTES:
+                    return f"Error: {a.filename} is too large to read ({a.size:,} bytes, limit {_ATTACHMENT_MAX_BYTES:,})."
+                try:
+                    text = (await a.read()).decode("utf-8")
+                except UnicodeDecodeError:
+                    return f"Error: {a.filename} is not a text file."
+                return f"{a.filename}, sent by {msg.author.display_name}:\n{text}"
+        known = ", ".join(dict.fromkeys(seen)) or "none"
+        return f"No attachment named '{filename}' in recent messages. Attachments there: {known}"
+
     return [
         Tool(
             "fetch_user_messages",
@@ -169,6 +195,19 @@ def discord_history_tools(channel: discord.abc.Messageable, bot_user_id: int) ->
                 },
             },
             fetch_channel_history,
+        ),
+        Tool(
+            "read_attachment",
+            "Read a text file (code, HTML, logs, CSV...) attached to a recent message in this channel, "
+            "including files you sent. Returns the newest one with that name.",
+            {
+                "type": "object",
+                "properties": {
+                    "filename": {"type": "string", "description": "File name as shown in [attached: ...]"},
+                },
+                "required": ["filename"],
+            },
+            read_attachment,
         ),
     ]
 
@@ -226,24 +265,21 @@ async def build_messages(
 # --------------------------------------------------------------------------- #
 # Sending
 # --------------------------------------------------------------------------- #
-def _chunk_message(text: str) -> list[str]:
-    """Split text into Discord's 2000-char limit, preferring newline boundaries."""
-    chunks = []
-    while len(text) > MAX_DISCORD_LENGTH:
-        split_at = text.rfind("\n", 0, MAX_DISCORD_LENGTH)
-        if split_at == -1:
-            split_at = MAX_DISCORD_LENGTH
-        chunks.append(text[:split_at])
-        text = text[split_at:].lstrip("\n")
-    chunks.append(text)
-    return chunks
-
-
 async def _send_reply(message: discord.Message, text: str) -> None:
     """Send the answer, quoting the triggering message so it's clear who is
-    being answered."""
-    first, *rest = _chunk_message(text)
-    await message.reply(first)
+    being answered. Long code goes along as files; if Discord won't take them
+    (no Attach Files permission, too large), it is sent as text instead."""
+    body, files = split_reply(text)
+    first, *rest = chunk_message(body)
+    if files:
+        try:
+            await message.reply(first, files=[discord.File(io.BytesIO(data), name) for name, data in files])
+        except discord.HTTPException as e:
+            log.warning("Sending %d file(s) failed, sending the code as text: %s", len(files), e)
+            first, *rest = chunk_message(text)
+            await message.reply(first)
+    else:
+        await message.reply(first)
     for chunk in rest:
         await message.channel.send(chunk)
 

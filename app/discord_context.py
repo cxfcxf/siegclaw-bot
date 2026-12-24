@@ -55,8 +55,9 @@ def is_status_message(msg: discord.Message, bot_user_id: int) -> bool:
 def format_line(msg: discord.Message) -> str:
     ts = msg.created_at.astimezone(TZ).strftime("%m-%d %H:%M")
     text = message_text(msg)
-    if not text and msg.attachments:
-        text = "[attachment]"
+    if msg.attachments:
+        names = ", ".join(a.filename for a in msg.attachments)
+        text = f"{text} [attached: {names}]".strip()
     return f"[{ts}] {msg.author.display_name}: {text}"
 
 

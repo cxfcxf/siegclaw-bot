@@ -129,6 +129,7 @@ Put `latest` back once `main` is fixed.
 app/
   main.py            entry point: logging, startup checks, clean shutdown
   discord_bot.py     Discord client, mention handling, status line, replies
+  reply_files.py     long code blocks to attachments, message splitting
   discord_context.py channel-history window + image/YouTube helpers
   agent.py           the model client, agent loop, retries, system prompt
   config.py          the settings, read from the environment
@@ -161,10 +162,14 @@ wiki/                the bot's wiki. Only home.md (the stock system prompt) is
   account details don't leak. There is no fallback model.
 - **Tools**: `web_search`, `image_search`, `web_scrape`, `web_map`, `web_crawl`,
   `delegate` (a helper that reads pages in its own context and returns a short
-  answer), `fetch_user_messages`, `fetch_channel_history`, `current_time` and the
-  wiki tools. Search pools Brave and Tavily keys, moving to the next when one
+  answer), `fetch_user_messages`, `fetch_channel_history`, `read_attachment`,
+  `current_time` and the wiki tools. Search pools Brave and Tavily keys, moving to the next when one
   runs out; without any, `web_search` uses Firecrawl. The bot has no shell or
   file access.
+- **Files**: in a reply too long for one message, code blocks over 1,000
+  characters are sent as attachments, built in memory and never saved on the
+  server. This needs the Attach Files permission; without it the code is sent as
+  text. `read_attachment` reads text files up to 200 KB back from the channel.
 - **Wiki** (`wiki/`): markdown pages with a one-line summary.
   `home.md` is the system prompt; the other pages appear in it as an index, and
   the model reads, searches and rewrites them itself. It cannot write `home`,
